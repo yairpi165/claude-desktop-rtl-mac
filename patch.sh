@@ -314,7 +314,9 @@ install_patch() {
         [ -f "$js_file" ] || continue
 
         # Skip Electron main-process entry — injecting there crashes startup.
-        if [ -n "$MAIN_BASENAME" ] && [ "$(basename "$js_file")" = "$MAIN_BASENAME" ]; then
+        # Since 18.x the entry is launcher.js, which loads index.pre.js (the old
+        # entry) through a V8 compile cache; skip both.
+        if [ -n "$MAIN_BASENAME" ] && { [ "$(basename "$js_file")" = "$MAIN_BASENAME" ] || [ "$(basename "$js_file")" = "index.pre.js" ]; }; then
             log "Skipping $(basename "$js_file") (Electron main process)"
             SKIPPED=$((SKIPPED + 1))
             continue

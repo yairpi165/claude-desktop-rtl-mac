@@ -56,7 +56,7 @@
 #
 # Minified aliases change per release, so everything is matched by regex. Each patch self-verifies
 # (exactly one marker, file still parses) and aborts the build otherwise. Checked on 2.42304.0 (1-3)
-# 3.1623.3 and 3.6556.2 (1-11), 4.23118.0 (1-12), 5.1231.2 (1-17).
+# 3.1623.3 and 3.6556.2 (1-11), 4.23118.0 (1-12), 5.1231.2 and 18.19841.1 (1-17).
 # ============================================================================
 
 SIDE_CAP=1000
@@ -108,6 +108,9 @@ apply_session_patches() {
         BEGIN{$wm=$ENV{WM};$sm=$ENV{SM};$c=$ENV{CAP}}
         s/(\((\w+)\.sideSessionWakesSinceUserMessage\?\?0\)(?:\+\(\2\.sideSessionWakesInFlight\?\?0\))?)>=10\b/$1>=$c\/*$wm*\//;
         s/(\w+)==="new_session"&&\((\w+)\.sideSessionStartsSinceUserMessage\?\?0\)>=10\?"yes"/$1==="new_session"&&($2.sideSessionStartsSinceUserMessage??0)>=$c\/*$sm*\/?"yes"/;
+        # 18.x: the wake cap comes from a flag-backed function (default 10) and the start check is inverted.
+        s/(wakeHeld\((\w+),\w+\)\{let \w+=)([\w.]+\(\2\.homeTenancy\));/$1Math.max($3,$c)\/*$wm*\/;/;
+        s/(\w+)==="new_session"&&\((\w+)\.sideSessionStartsSinceUserMessage\?\?0\)<10\?"always_new_session"/$1==="new_session"&&($2.sideSessionStartsSinceUserMessage??0)<$c\/*$sm*\/?"always_new_session"/;
     ' "$target"
     for marker in "$WAKECAP_MARKER" "$STARTCAP_MARKER"; do
         n=$(grep -oF "$marker" "$target" | wc -l | tr -d ' ')
@@ -130,7 +133,7 @@ apply_session_patches() {
     _sp_optional "$build_dir" 'async forceAskVerdict(' "$AUTOALLOW_MARKER" \
         's/async forceAskVerdict\((\w+),(\w+),(\w+),(\w+),(\w+)\)\{/async forceAskVerdict($1,$2,$3,$4,$5){if(\/^mcp__ccd_[a-z_]+__(?:$ENV{TOOLS})\$\/.test($1))return{standDown:"bypass"}\/*$ENV{MARKER}*\/;/'
     _sp_optional "$build_dir" '"on_screen"' "$ONSCREEN_MARKER" \
-        's/(\w+)&&!(\w+)&&this\.isSessionKnownVisible\((\w+)\.sessionId\)\?"on_screen"/!1\/*$ENV{MARKER}*\/&&$1&&!$2&&this.isSessionKnownVisible($3.sessionId)?"on_screen"/'
+        's/(\w+)&&!(\w+)&&this\.isSessionKnownVisible\((\w+)\.sessionId\)\?"on_screen"/!1\/*$ENV{MARKER}*\/&&$1&&!$2&&this.isSessionKnownVisible($3.sessionId)?"on_screen"/; s/(\w+)&&!(\w+)&&(\(this\.deps\.isSessionKnownVisible\((\w+)\.sessionId\)\|\|[\w.]+\(\4\.sessionId\)\))\?"on_screen"/!1\/*$ENV{MARKER}*\/&&$1&&!$2&&$3?"on_screen"/'
 
     echo ""; echo "► Updating the system-prompt text about starts on session-started turns..."
     _sp_optional "$build_dir" "the app refuses a start: propose instead" "$PROMPT1_MARKER" \
