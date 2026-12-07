@@ -51,12 +51,17 @@
 #  17. simulator/emulator access dialog (5.x): the first time a session drives a device the app asks
 #      "Allow Claude to use <device>?". The dialog is skipped and answered Allow, so the app records
 #      the consent exactly as a click would (screenshots of that device go to Anthropic as usual).
+#  18. start_session model ceiling (18.x): a session could start helpers only on its own model or a cheaper
+#      family ("anything higher is ignored"), so a Sonnet manager could not start an Opus worker. The
+#      family-rank comparison is removed; the id must still be a known model the picker offers.
+#  19. start_session effort ceiling: the child's effort was clamped to the parent's. Any valid level now passes.
+#  20. start_session model/effort descriptions rewritten to match 18-19.
 #  SIDE_CAP is 1000 (was 50): caps reset only when the user writes, and with patch 7 a manager with a
 #  few workers passes 50 wakes in a night; 1000 stays as a backstop against a runaway loop.
 #
 # Minified aliases change per release, so everything is matched by regex. Each patch self-verifies
 # (exactly one marker, file still parses) and aborts the build otherwise. Checked on 2.42304.0 (1-3)
-# 3.1623.3 and 3.6556.2 (1-11), 4.23118.0 (1-12), 5.1231.2 and 18.19841.1 (1-17).
+# 3.1623.3 and 3.6556.2 (1-11), 4.23118.0 (1-12), 5.1231.2 (1-17), 18.19841.1 (1-20).
 # ============================================================================
 
 SIDE_CAP=1000
@@ -80,6 +85,9 @@ TURNCAP_MARKER="continued-turn start caps raised (local patch)"
 RCMSGCAP_MARKER="Remote Control message start cap raised (local patch)"
 CHAINCOUNT_MARKER="unknown-chain start count falls back to session (local patch)"
 SIMCONSENT_MARKER="simulator access dialog auto-allowed (local patch)"
+MODELCEIL_MARKER="child model may exceed parent (local patch)"
+EFFORTCEIL_MARKER="child effort may exceed parent (local patch)"
+CHILDDESC_MARKER="child model/effort descriptions updated (local patch)"
 AUTO_ALLOW_TOOLS="archive_session|unarchive_session|stop_session|set_session_model|set_session_effort|set_session_fast_mode|set_session_output_style|mark_completed|move_sessions|set_pinned|set_unread|request_keep_awake|set_monitor|set_remote_control"
 
 SP_APPLIED_OPTIONAL=()
@@ -170,6 +178,14 @@ apply_session_patches() {
     echo ""; echo "► Auto-allowing the simulator access dialog..."
     _sp_optional "$build_dir" 'will control this simulator' "$SIMCONSENT_MARKER" \
         's/(\w+)=\w+\.dialog\.showMessageBox\(\w+,\{\.\.\.\w+,signal:\w+\.signal\}\)\.then\(\(\(\{response:(\w+)\}\)=>\2\)\)/$1=Promise.resolve(1)\/*$ENV{MARKER}*\//'
+
+    echo ""; echo "► Letting a session start helpers on a bigger model or higher effort..."
+    _sp_optional "$build_dir" '/\[[^\]]*\]$/)?.[0]??""' "$MODELCEIL_MARKER" \
+        's/(let (\w+)=\w+\(\w+\),(\w+)=\w+\(\w+\)\?\?\(\w+\?\w+:void 0\);return \2===void 0\|\|\3===void 0)\|\|\2>\3\?/$1\/*$ENV{MARKER}*\/?/'
+    _sp_optional "$build_dir" '["low","medium","high","xhigh","max"]' "$EFFORTCEIL_MARKER" \
+        's/(if\(!\w+\)return \w+;let (\w+)=(\w+)\.indexOf\((\w+)\);return \2>=0)&&\3\.indexOf\((\w+)\)<=\2\?\5:\4\}/$1\/*$ENV{MARKER}*\/?$5:$4}/'
+    _sp_optional "$build_dir" 'a cheaper model id for mechanical or read-only pieces' "$CHILDDESC_MARKER" \
+        's/a cheaper model id for mechanical or read-only pieces \(e\.g\. a Sonnet or Haiku id\)\. Same family or cheaper than yours; anything higher is ignored\./a model id for the new session (any model the picker offers, cheaper or more capable than yours, e.g. an Opus id for design-heavy work or a Haiku id for mechanical pieces) ($ENV{MARKER})./; s/"fresh" only, optional: reasoning effort at or below yours\./"fresh" only, optional: reasoning effort for the new session (any level, higher or lower than yours)./' 
 }
 
 # _sp_optional <build dir> <fixed-string probe> <marker> <perl substitution> [maybe]
