@@ -1,0 +1,42 @@
+# shellcheck shell=bash
+# ============================================================================
+# Vela bridge (sourced by patch.sh, after the session patches).
+#
+# Copies vela-bridge/{boot,tap,desktop,paths}.js into .vite/build/vela-bridge/ and appends one
+# guarded line to the chunk that exports claudeCodeSessionManager, so the main process starts a
+# loopback HTTP API (127.0.0.1, bearer token in ~/Library/Application Support/Claude/vela-bridge.json,
+# mode 0600) that lets the Vela CEO (Hermes) and the Vela dispatcher drive Code-tab sessions with
+# Desktop's own session tools: start a child of a given manager session, send messages, set
+# title/model/effort, archive/unarchive, stop, list with state. delete_session and clear_session are
+# never offered. Skipped with VELA_BRIDGE=0. Checked on 18.19841.1.
+# ============================================================================
+
+VELA_BRIDGE="${VELA_BRIDGE-1}"
+VELA_BRIDGE_MARKER="vela bridge loader (local patch)"
+VELA_BRIDGE_FILES="boot.js tap.js desktop.js paths.js"
+
+# apply_vela_bridge <.vite/build dir>
+apply_vela_bridge() {
+    local build_dir="$1" target n f
+    if [ "$VELA_BRIDGE" = "0" ]; then echo "  [-] Vela bridge skipped (VELA_BRIDGE=0)"; return 0; fi
+    echo ""; echo "► Adding the Vela bridge..."
+    node "$SCRIPT_DIR/vela-bridge/verify-build.js" "$build_dir" || { echo "  [X] Vela bridge: build check failed — aborting (no broken app produced)" >&2; exit 1; }
+    mkdir -p "$build_dir/vela-bridge"
+    for f in $VELA_BRIDGE_FILES; do cp "$SCRIPT_DIR/vela-bridge/$f" "$build_dir/vela-bridge/$f"; done
+    target=$(grep -lF 'exports.claudeCodeSessionManager=' "$build_dir"/index.chunk-*.js | head -1)
+    if ! grep -qF "$VELA_BRIDGE_MARKER" "$target"; then
+        printf '\n;try{require("./vela-bridge/boot.js")(__dirname)}catch(e){console.error("[vela-bridge]",e)}/*%s*/\n' "$VELA_BRIDGE_MARKER" >> "$target"
+    fi
+    n=$(grep -oF "$VELA_BRIDGE_MARKER" "$target" | wc -l | tr -d ' ')
+    [ "$n" = "1" ] || { echo "  [X] Vela bridge loader count=$n (expected 1)" >&2; exit 1; }
+    node --check "$target" || { echo "  [X] $(basename "$target") does not parse after the bridge loader" >&2; exit 1; }
+    for f in $VELA_BRIDGE_FILES; do node --check "$build_dir/vela-bridge/$f" || exit 1; done
+    echo "  [+] Vela bridge loader in $(basename "$target")"
+}
+
+# verify_vela_bridge <repacked app.asar>
+verify_vela_bridge() {
+    [ "$VELA_BRIDGE" = "0" ] && return 0
+    LC_ALL=C grep -aq "$VELA_BRIDGE_MARKER" "$1" || { echo "  [X] Vela bridge loader missing from repacked asar" >&2; exit 1; }
+    echo "  [+] Vela bridge present in repacked asar"
+}

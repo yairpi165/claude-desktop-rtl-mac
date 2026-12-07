@@ -1,0 +1,128 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const http = require('node:http');
+const crypto = require('node:crypto');
+const { once } = require('node:events');
+const { startTap } = require('../tap.js');
+
+const MANAGER = 'local_00000000-0000-4000-8000-000000000001';
+const CHILD = 'local_00000000-0000-4000-8000-000000000009';
+
+function fakeDesktop() {
+  const calls = [];
+  return {
+    calls,
+    listSessions: async () => [{ id: MANAGER, title: 'Vela OSS CEO desk 1', state: 'idle', parentId: null, lastActivityAt: null }],
+    sessionExists: async (id) => id === MANAGER || id === CHILD,
+    callTool: async (server, tool, args, as) => {
+      calls.push({ server, tool, args, as });
+      return tool === 'start_session' ? `Started session ${CHILD} ("${args.title}").` : 'done';
+    },
+    wake: async (id, text) => calls.push({ wake: id, text }),
+  };
+}
+
+async function setup(extra = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vela-bridge-'));
+  const file = path.join(dir, 'vela-bridge.json');
+  fs.writeFileSync(file, JSON.stringify({ port: 0, ...extra }));
+  const desktop = fakeDesktop();
+  const server = startTap({ desktop, file, log: () => {} });
+  await once(server, 'listening');
+  const port = server.address().port;
+  const { token } = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const call = async (method, route, body, auth = token) => {
+    const response = await fetch(`http://127.0.0.1:${port}${route}`, {
+      method,
+      headers: { authorization: `Bearer ${auth}`, 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  return { dir, file, desktop, server, call };
+}
+
+test('creates a 0600 config with a random token and refuses a wrong token', async () => {
+  const { file, server, call } = await setup();
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.match(JSON.parse(fs.readFileSync(file, 'utf8')).token, /^[0-9a-f]{64}$/);
+  assert.equal((await call('GET', '/v1/sessions', undefined, 'nope')).status, 401);
+  assert.equal((await call('GET', '/v1/sessions')).body.sessions[0].id, MANAGER);
+  server.close();
+});
+
+test('runs start_session as the manager, through the launcher gate', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-'));
+  const gateLog = path.join(dir, 'gate.log');
+  const gate = path.join(dir, 'gate.js');
+  fs.writeFileSync(
+    gate,
+    `const fs=require('fs');const i=JSON.parse(fs.readFileSync(0,'utf8'));fs.appendFileSync(${JSON.stringify(gateLog)},JSON.stringify(i)+'\\n');
+     if(i.hook_event_name==='PreToolUse'){ if(i.tool_input.title.endsWith(' 4')) console.log(JSON.stringify({hookSpecificOutput:{permissionDecision:'deny',permissionDecisionReason:'cap 3'}}));
+       else console.log(JSON.stringify({hookSpecificOutput:{permissionDecision:'allow',updatedInput:{...i.tool_input,prompt:i.tool_input.prompt+' REPORT'}}})); } else console.log('{}');`,
+  );
+  const { desktop, server, call } = await setup({ gate: [process.execPath, gate] });
+  const ok = await call('POST', '/v1/tool', { as: MANAGER, tool: 'start_session', args: { title: 'Vela OSS Core dev 3', prompt: 'Do it.' } });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.deepEqual(desktop.calls[0], { server: 'ccd_session', tool: 'start_session', args: { title: 'Vela OSS Core dev 3', prompt: 'Do it. REPORT' }, as: MANAGER });
+  const denied = await call('POST', '/v1/tool', { as: MANAGER, tool: 'start_session', args: { title: 'Vela OSS Core dev 4', prompt: 'x' } });
+  assert.equal(denied.status, 403);
+  assert.match(denied.body.error, /cap 3/);
+  assert.equal(desktop.calls.length, 1, 'a refused start never reaches Desktop');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const lines = fs.readFileSync(gateLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  const post = lines.find((line) => line.hook_event_name === 'PostToolUse');
+  assert.equal(post.vela_caller_id, MANAGER);
+  assert.match(post.tool_response, new RegExp(CHILD));
+  server.close();
+});
+
+test('refuses delete/clear, unknown tools and unknown callers', async () => {
+  const { desktop, server, call } = await setup();
+  assert.equal((await call('POST', '/v1/tool', { as: MANAGER, tool: 'delete_session', args: { session_id: CHILD } })).status, 403);
+  assert.equal((await call('POST', '/v1/tool', { as: MANAGER, tool: 'clear_session', args: { session_id: CHILD } })).status, 403);
+  assert.equal((await call('POST', '/v1/tool', { as: MANAGER, tool: 'set_permission_mode', args: {} })).status, 400);
+  assert.equal((await call('POST', '/v1/tool', { as: 'local_nobody', tool: 'send_message', args: {} })).status, 404);
+  assert.equal(desktop.calls.length, 0);
+  const title = await call('POST', '/v1/tool', { as: MANAGER, tool: 'set_session_title', args: { session_id: CHILD, title: 'x' } });
+  assert.equal(title.status, 200);
+  assert.equal(desktop.calls[0].server, 'ccd_session_mgmt');
+  server.close();
+});
+
+test('wakes a session and forwards a signed message to the CEO webhook', async () => {
+  const received = [];
+  const hook = http.createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => (body += chunk));
+    request.on('end', () => {
+      received.push({ headers: request.headers, body });
+      response.end('{}');
+    });
+  });
+  hook.listen(0, '127.0.0.1');
+  await once(hook, 'listening');
+  const secret = 's3cret';
+  const { desktop, server, call } = await setup({ ceo: { url: `http://127.0.0.1:${hook.address().port}/p/vela-lab/webhooks/vela-ceo`, secret } });
+  assert.equal((await call('POST', '/v1/wake', { session_id: CHILD, text: 'nonce 7' })).status, 200);
+  assert.deepEqual(desktop.calls[0], { wake: CHILD, text: 'nonce 7' });
+  assert.equal((await call('POST', '/v1/wake', { session_id: 'local_x', text: 'hi' })).status, 404);
+  assert.equal((await call('POST', '/v1/ceo', { from: 'Vela OSS Core lead 1', text: 'blocked on PR 12' })).status, 200);
+  const [{ headers, body }] = received;
+  const expected = crypto.createHmac('sha256', secret).update(`${headers['x-webhook-timestamp']}.${body}`).digest('hex');
+  assert.equal(headers['x-webhook-signature-v2'], expected);
+  assert.equal(JSON.parse(body).text, 'blocked on PR 12');
+  server.close();
+  hook.close();
+});
+
+test('says clearly when no CEO channel is configured', async () => {
+  const { server, call } = await setup();
+  const result = await call('POST', '/v1/ceo', { from: 'x', text: 'y' });
+  assert.equal(result.status, 503);
+  server.close();
+});

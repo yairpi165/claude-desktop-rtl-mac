@@ -46,6 +46,10 @@ PATCHED_ASAR="$PATCHED_APP/Contents/Resources/app.asar"
 # shellcheck source=session-patches.sh
 source "$SCRIPT_DIR/session-patches.sh"
 
+# Vela bridge (loopback API for the Vela CEO / dispatcher; VELA_BRIDGE=0 skips it).
+# shellcheck source=vela-bridge.sh
+source "$SCRIPT_DIR/vela-bridge.sh"
+
 TMP_DIR=""
 
 # ---------------------------------------------------------------------------
@@ -344,6 +348,7 @@ install_patch() {
 
     # --- Session patches ---
     apply_session_patches "$BUILD_DIR"
+    apply_vela_bridge "$BUILD_DIR"
 
     # --- Repack ASAR ---
     step "Repacking app.asar..."
@@ -351,6 +356,7 @@ install_patch() {
     cp "$TMP_DIR/app.asar.new" "$PATCHED_ASAR"
     success "Repacked."
     verify_session_patches "$PATCHED_ASAR"
+    verify_vela_bridge "$PATCHED_ASAR"
     ensure_session_allow_rules
 
     # --- Disable ASAR integrity fuse ---

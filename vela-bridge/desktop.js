@@ -1,0 +1,136 @@
+'use strict';
+// Adapter from the Vela bridge tap onto Claude Desktop's main-process internals (checked on
+// 18.19841.1). Everything is found at runtime by stable strings, never by minified names:
+//   - the session manager: the chunk that has `exports.claudeCodeSessionManager=`;
+//   - the two in-process tool servers: exported factories whose source names them
+//     (`ccd_session`: has "unreadRefusals" and "start_session"; `ccd_session_mgmt`: has
+//     "sessionInReachOf"), each checked by its `serverName` after the call.
+// Tools run through the server's own handleToolCall with a context for the manager session, so
+// Desktop applies its own rules (start_session makes a child of that session; the session patches
+// lift the "only on the user's own words" guard, as for any manager session).
+
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const MANAGER_MARKER = 'exports.claudeCodeSessionManager=';
+const SESSION_SERVER = 'ccd_session';
+const MGMT_SERVER = 'ccd_session_mgmt';
+
+function chunkFiles(buildDir) {
+  return fs.readdirSync(buildDir).filter((name) => /^index\.chunk-.*\.js$/.test(name)).map((name) => path.join(buildDir, name));
+}
+
+/** Calls exported zero-arg-safe factories whose source matches, and returns the spec with `serverName`. */
+function findServer(mod, serverName, mustContain) {
+  for (const value of Object.values(mod)) {
+    if (typeof value !== 'function') continue;
+    let source;
+    try {
+      source = Function.prototype.toString.call(value);
+    } catch {
+      continue;
+    }
+    if (!mustContain.every((text) => source.includes(text))) continue;
+    if (!/^function\s*\w*\s*\(/.test(source)) continue;
+    try {
+      const spec = value();
+      if (spec && spec.serverName === serverName && typeof spec.handleToolCall === 'function') return spec;
+    } catch {
+      // Not the factory; try the next export.
+    }
+  }
+  return undefined;
+}
+
+function toIso(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return new Date(value).toISOString();
+  if (typeof value === 'string' && !Number.isNaN(Date.parse(value))) return new Date(value).toISOString();
+  return null;
+}
+
+/** Text of an MCP-style tool result ({content:[{type:'text',text}], isError}). */
+function resultText(result) {
+  if (typeof result === 'string') return { text: result, isError: false };
+  const content = result && Array.isArray(result.content) ? result.content : [];
+  const text = content.filter((part) => part && part.type === 'text').map((part) => part.text).join('\n');
+  return { text, isError: Boolean(result && result.isError) };
+}
+
+function createDesktopAdapter({ buildDir, requireImpl = require } = {}) {
+  let loaded;
+  function load() {
+    if (loaded) return loaded;
+    let manager;
+    let sessionServer;
+    let mgmtServer;
+    for (const file of chunkFiles(buildDir)) {
+      const source = fs.readFileSync(file, 'utf8');
+      if (!manager && source.includes(MANAGER_MARKER)) manager = requireImpl(file).claudeCodeSessionManager;
+      if (source.includes('Starting sessions is not enabled here.') || source.includes("This tool requires user approval, which isn't available in this context.")) {
+        const mod = requireImpl(file);
+        sessionServer = sessionServer || findServer(mod, SESSION_SERVER, ['unreadRefusals', 'start_session']);
+        mgmtServer = mgmtServer || findServer(mod, MGMT_SERVER, ['sessionInReachOf']);
+      }
+    }
+    const missing = [!manager && 'session manager', !sessionServer && SESSION_SERVER, !mgmtServer && MGMT_SERVER].filter(Boolean);
+    if (missing.length > 0) throw new Error(`Claude Desktop internals not found: ${missing.join(', ')} (app version changed?)`);
+    loaded = { manager, servers: { [SESSION_SERVER]: sessionServer, [MGMT_SERVER]: mgmtServer } };
+    return loaded;
+  }
+
+  function record(id) {
+    return load().manager.sessions.get(id);
+  }
+
+  /** The context Desktop builds for a session's own tool calls, reduced to what these tools read. */
+  function contextFor(sessionId) {
+    return {
+      sessionId,
+      sessionType: 'ccd',
+      getSdkPermissionMode: () => (record(sessionId) && record(sessionId).permissionMode) || 'default',
+      getSessionTitle: () => record(sessionId) && record(sessionId).title,
+      isUnattendedSession: () => false,
+    };
+  }
+
+  return {
+    load,
+    async listSessions() {
+      const { manager } = load();
+      return [...manager.sessions.values()].map((s) => ({
+        id: s.sessionId,
+        title: s.title || '',
+        state: s.isArchived ? 'archived' : s.isRunning ? 'running' : 'idle',
+        parentId: (s.spawnedFrom && !s.lineageDetached && s.spawnedFrom.sessionId) || null,
+        lastActivityAt: toIso(s.lastActivityAt),
+        model: s.model || null,
+        effort: s.effort || null,
+        cwd: s.cwd || null,
+      }));
+    },
+    async sessionExists(id) {
+      return typeof id === 'string' && load().manager.sessions.has(id);
+    },
+    async callTool(serverName, tool, args, asSessionId) {
+      const server = load().servers[serverName];
+      if (!server) throw new Error(`no server ${serverName}`);
+      const meta = { toolUseId: undefined, refusal: () => undefined };
+      const result = await server.handleToolCall(tool, args, contextFor(asSessionId), undefined, meta, AbortSignal.timeout(120000));
+      const { text, isError } = resultText(result);
+      if (isError) {
+        const error = new Error(text || `${tool} was refused`);
+        error.status = 409;
+        throw error;
+      }
+      return text;
+    },
+    async wake(sessionId, text) {
+      // Same origin the app uses for its own wakes (side-session reports): not a person turn.
+      const outcome = await load().manager.sendMessage(sessionId, text, undefined, { origin: { kind: 'auto-continuation' }, messageUuid: crypto.randomUUID() });
+      if (outcome && outcome.delivered === false && !outcome.queued) throw new Error(`not delivered: ${outcome.reason || 'unknown reason'}`);
+    },
+  };
+}
+
+module.exports = { createDesktopAdapter, findServer, resultText, toIso };
