@@ -39,7 +39,7 @@ const ALLOWED_TOOLS = {
 };
 const REFUSED_TOOLS = new Set(['delete_session', 'clear_session']);
 /** Tools the launcher gate sees before (may deny / rewrite) and after (records) they run. */
-const GATED_BEFORE = new Set(['start_session', 'set_session_title']);
+const GATED_BEFORE = new Set(['start_session', 'set_session_title', 'unarchive_session']);
 const GATED_AFTER = new Set(['start_session', 'archive_session', 'unarchive_session']);
 
 const { configPath } = require('./paths.js');
