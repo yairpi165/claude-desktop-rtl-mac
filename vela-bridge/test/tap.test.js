@@ -94,6 +94,14 @@ test('refuses delete/clear, unknown tools and unknown callers', async () => {
   server.close();
 });
 
+test('reads plan usage (get_usage) without the gate', async () => {
+  const { desktop, server, call } = await setup({ gate: ['/nonexistent/gate'] });
+  const usage = await call('POST', '/v1/tool', { as: MANAGER, tool: 'get_usage', args: {} });
+  assert.equal(usage.status, 200);
+  assert.deepEqual(desktop.calls[0], { server: 'ccd_session_mgmt', tool: 'get_usage', args: {}, as: MANAGER });
+  server.close();
+});
+
 test('wakes a session and forwards a signed message to the CEO webhook', async () => {
   const received = [];
   const hook = http.createServer((request, response) => {

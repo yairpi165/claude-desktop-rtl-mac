@@ -8,7 +8,7 @@ Lets the Vela CEO (a Hermes agent) and the Vela dispatcher drive Code-tab sessio
 | Route | Does |
 |---|---|
 | `GET /v1/sessions` | every session: id, title, state (running / idle / archived), parent, last activity, model, effort, cwd |
-| `POST /v1/tool {as, tool, args}` | one session tool as session `as`: `start_session`, `send_message`, `list_sessions`, `get_session`, `set_session_title`, `set_session_model`, `set_session_effort`, `archive_session`, `unarchive_session`, `stop_session`. `delete_session` and `clear_session` are refused (they stay with Yair) |
+| `POST /v1/tool {as, tool, args}` | one session tool as session `as`: `start_session`, `send_message`, `list_sessions`, `get_session`, `set_session_title`, `set_session_model`, `set_session_effort`, `archive_session`, `unarchive_session`, `stop_session`, `get_usage` (read-only plan limits, as the usage card shows them). `delete_session` and `clear_session` are refused (they stay with Yair) |
 | `POST /v1/wake {session_id, text}` | message into a session the way the app's own wakes are sent (not a person turn) |
 | `POST /v1/ceo {from, text}` | Hermes Generic-V2 signed webhook to `ceo.url` (the CEO's Vela conversation) |
 

@@ -36,6 +36,7 @@ const ALLOWED_TOOLS = {
   archive_session: 'ccd_session_mgmt',
   unarchive_session: 'ccd_session_mgmt',
   stop_session: 'ccd_session_mgmt',
+  get_usage: 'ccd_session_mgmt', // read-only: plan limits (the usage card) and a session's context
 };
 const REFUSED_TOOLS = new Set(['delete_session', 'clear_session']);
 /** Tools the launcher gate sees before (may deny / rewrite) and after (records) they run. */
