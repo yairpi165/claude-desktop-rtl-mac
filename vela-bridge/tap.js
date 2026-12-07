@@ -38,6 +38,9 @@ const ALLOWED_TOOLS = {
   stop_session: 'ccd_session_mgmt',
 };
 const REFUSED_TOOLS = new Set(['delete_session', 'clear_session']);
+/** Tools the launcher gate sees before (may deny / rewrite) and after (records) they run. */
+const GATED_BEFORE = new Set(['start_session', 'set_session_title']);
+const GATED_AFTER = new Set(['start_session', 'archive_session', 'unarchive_session']);
 
 const { configPath } = require('./paths.js');
 
@@ -165,18 +168,23 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch }
     if (typeof as !== 'string' || !(await desktop.sessionExists(as))) throw new HttpError(404, `session "${as}" (as) not found`);
     let input = args && typeof args === 'object' ? args : {};
     const config = getConfig();
-    const gated = tool === 'start_session' && Array.isArray(config.gate) && config.gate.length > 0;
-    if (gated) {
-      const verdict = await runGate(config.gate, { hook_event_name: 'PreToolUse', tool_name: 'mcp__ccd_session__start_session', tool_input: input, vela_caller_id: as });
+    const gate = Array.isArray(config.gate) && config.gate.length > 0 ? config.gate : null;
+    const toolName = `mcp__${server}__${tool}`;
+    const hook = (event, extra) => runGate(gate, { hook_event_name: event, tool_name: toolName, tool_input: input, vela_caller_id: as, ...extra });
+    if (gate && GATED_BEFORE.has(tool)) {
+      const verdict = await hook('PreToolUse', {});
       const out = (verdict && verdict.hookSpecificOutput) || {};
       if (out.permissionDecision === 'deny') throw new HttpError(403, out.permissionDecisionReason || 'refused by the launcher');
       if (out.updatedInput && typeof out.updatedInput === 'object') input = out.updatedInput;
     }
-    const text = await desktop.callTool(server, tool, input, as);
-    if (gated || (tool === 'archive_session' && Array.isArray(config.gate) && config.gate.length > 0)) {
-      const toolName = tool === 'start_session' ? 'mcp__ccd_session__start_session' : 'mcp__ccd_session_mgmt__archive_session';
-      runGate(config.gate, { hook_event_name: 'PostToolUse', tool_name: toolName, tool_input: input, tool_response: text, vela_caller_id: as }).catch((error) => log(`gate PostToolUse failed: ${error.message}`));
+    let text;
+    try {
+      text = await desktop.callTool(server, tool, input, as);
+    } catch (error) {
+      if (gate && GATED_BEFORE.has(tool)) hook('PostToolUseFailure', { error: error instanceof Error ? error.message : String(error) }).catch((e) => log(`gate PostToolUseFailure failed: ${e.message}`));
+      throw error;
     }
+    if (gate && GATED_AFTER.has(tool)) hook('PostToolUse', { tool_response: text }).catch((error) => log(`gate PostToolUse failed: ${error.message}`));
     return text;
   }
 

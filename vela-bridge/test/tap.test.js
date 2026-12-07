@@ -126,3 +126,32 @@ test('says clearly when no CEO channel is configured', async () => {
   assert.equal(result.status, 503);
   server.close();
 });
+
+test('tells the gate when a start fails, and gates renames', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-'));
+  const gateLog = path.join(dir, 'gate.log');
+  const gate = path.join(dir, 'gate.js');
+  fs.writeFileSync(
+    gate,
+    `const fs=require('fs');const i=JSON.parse(fs.readFileSync(0,'utf8'));fs.appendFileSync(${JSON.stringify(gateLog)},JSON.stringify(i)+'\\n');
+     if(i.hook_event_name==='PreToolUse'&&i.tool_name.endsWith('set_session_title')) console.log(JSON.stringify({hookSpecificOutput:{permissionDecision:'deny',permissionDecisionReason:'no Vela renames'}})); else console.log('{}');`,
+  );
+  const { desktop, server, call } = await setup({ gate: [process.execPath, gate] });
+  desktop.callTool = async () => {
+    const error = new Error('background is required');
+    error.status = 409;
+    throw error;
+  };
+  const failed = await call('POST', '/v1/tool', { as: MANAGER, tool: 'start_session', args: { title: 'Vela OSS Core dev 1', prompt: 'x' } });
+  assert.equal(failed.status, 409);
+  const renamed = await call('POST', '/v1/tool', { as: MANAGER, tool: 'set_session_title', args: { session_id: CHILD, title: 'Vela OSS Core lead 9' } });
+  assert.equal(renamed.status, 403);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const events = fs.readFileSync(gateLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).map((line) => `${line.hook_event_name} ${line.tool_name}`);
+  assert.deepEqual(events, [
+    'PreToolUse mcp__ccd_session__start_session',
+    'PostToolUseFailure mcp__ccd_session__start_session',
+    'PreToolUse mcp__ccd_session_mgmt__set_session_title',
+  ]);
+  server.close();
+});
