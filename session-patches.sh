@@ -56,6 +56,11 @@
 #      family-rank comparison is removed; the id must still be a known model the picker offers.
 #  19. start_session effort ceiling: the child's effort was clamped to the parent's. Any valid level now passes.
 #  20. start_session model/effort descriptions rewritten to match 18-19.
+#  21. side-session hand-over: the app has no way to move a child to another parent. detach_session only
+#      makes it top level, and then nobody gets its reports, so after a manager handoff the old manager's
+#      workers kept reporting to the old session. detach_session gains `to_session_id`: the parent moves its
+#      child under that session (checked: exists, not archived, not itself, not under the child), so its
+#      turn ends and reports reach the new manager. Implemented as a new reparentSessionTo() manager method.
 #  SIDE_CAP is 1000 (was 50): caps reset only when the user writes, and with patch 7 a manager with a
 #  few workers passes 50 wakes in a night; 1000 stays as a backstop against a runaway loop.
 #
@@ -88,6 +93,11 @@ SIMCONSENT_MARKER="simulator access dialog auto-allowed (local patch)"
 MODELCEIL_MARKER="child model may exceed parent (local patch)"
 EFFORTCEIL_MARKER="child effort may exceed parent (local patch)"
 CHILDDESC_MARKER="child model/effort descriptions updated (local patch)"
+REPARENT_METHOD_MARKER="side session re-parent method (local patch)"
+REPARENT_TOOL_MARKER="detach_session moves under to_session_id (local patch)"
+REPARENT_CALL_MARKER="detach_session passes to_session_id (local patch)"
+REPARENT_SCHEMA_MARKER="detach_session to_session_id parameter (local patch)"
+REPARENT_DESC_MARKER="detach_session description mentions to_session_id (local patch)"
 AUTO_ALLOW_TOOLS="archive_session|unarchive_session|stop_session|set_session_model|set_session_effort|set_session_fast_mode|set_session_output_style|mark_completed|move_sessions|set_pinned|set_unread|request_keep_awake|set_monitor|set_remote_control"
 
 SP_APPLIED_OPTIONAL=()
@@ -185,7 +195,21 @@ apply_session_patches() {
     _sp_optional "$build_dir" '["low","medium","high","xhigh","max"]' "$EFFORTCEIL_MARKER" \
         's/(if\(!\w+\)return \w+;let (\w+)=(\w+)\.indexOf\((\w+)\);return \2>=0)&&\3\.indexOf\((\w+)\)<=\2\?\5:\4\}/$1\/*$ENV{MARKER}*\/?$5:$4}/'
     _sp_optional "$build_dir" 'a cheaper model id for mechanical or read-only pieces' "$CHILDDESC_MARKER" \
-        's/a cheaper model id for mechanical or read-only pieces \(e\.g\. a Sonnet or Haiku id\)\. Same family or cheaper than yours; anything higher is ignored\./a model id for the new session (any model the picker offers, cheaper or more capable than yours, e.g. an Opus id for design-heavy work or a Haiku id for mechanical pieces) ($ENV{MARKER})./; s/"fresh" only, optional: reasoning effort at or below yours\./"fresh" only, optional: reasoning effort for the new session (any level, higher or lower than yours)./' 
+        's/a cheaper model id for mechanical or read-only pieces \(e\.g\. a Sonnet or Haiku id\)\. Same family or cheaper than yours; anything higher is ignored\./a model id for the new session (any model the picker offers, cheaper or more capable than yours, e.g. an Opus id for design-heavy work or a Haiku id for mechanical pieces) ($ENV{MARKER})./; s/"fresh" only, optional: reasoning effort at or below yours\./"fresh" only, optional: reasoning effort for the new session (any level, higher or lower than yours)./'
+
+    # 21. detach_session gains to_session_id: the parent moves its child under another session (its successor
+    # after a handoff) instead of to top level, so the child's turn ends and reports reach the new manager.
+    echo ""; echo "► Letting a manager hand its side sessions to another session (detach_session to_session_id)..."
+    _sp_optional "$build_dir" 'async detachFromParent(' "$REPARENT_METHOD_MARKER" \
+        's#(async detachFromParent\((\w+),(\w+)\)\{let (\w+)=this\.sessions\.get\(\2\);if\(!\4\)throw Error\("Session not found\."\);let (\w+)=([\w.]+)\(\4\);if\(!\5\)\{[^{}]*\}([\w.]+)\(\4\);)#async reparentSessionTo(e,t){let i=this.sessions.get(e),p=this.sessions.get(t);if(!i)throw Error("Session not found.");if(!p||p.isArchived)throw Error("the session to move it under was not found or is archived");if(e===t)throw Error("a session can not be moved under itself");for(let q=p,k=0;q&&k<64;k++){if(q.sessionId===e)throw Error("that session is nested under the one being moved");q=q.spawnedFrom?.sessionId?this.sessions.get(q.spawnedFrom.sessionId):void 0}if(!i.spawnedFrom)throw Error("only a side session can be moved");$7(i);i.spawnedFrom={...i.spawnedFrom,sessionId:t};i.lineageDetached=void 0;i.lineageDetachedBy=void 0;i.displayParentSessionId=void 0;this.sessions.relink(i);let s=this.saveSession(i);this.persistence.flush(e);this.emitSessionUpdated(i);await s;try{this.linkedFamilyRoster.refreshLinkedFamilyRoster?.(i)}catch{}/*$ENV{MARKER}*/}$1#'
+    _sp_optional "$build_dir" 'detach_session only moves a session this session started' "$REPARENT_TOOL_MARKER" \
+        's#async function (\w+)\((\w+),(\w+),(\w+),(\w+),(\w+)\)\{(let (\w+)=await \3\.getSession\(\6\);if\(!\8\)return (\w+)\.(\w+)\(\5\?"This session is no longer available\.".{0,2500}?return \9\.(\w+)\(\x60Session \$\{\w+\} is already a top-level session\..{0,300}?)let (\w+)=\8\.lineage\.sessionId;try\{await \3\.detachFromParent\(\6,"agent"\)\}#async function $1($2,$3,$4,$5,$6,__rpTo){$7let $12=$8.lineage.sessionId;if(!$5&&typeof __rpTo=="string"&&__rpTo.trim()!==""){let __t=__rpTo.trim();try{await $3.reparentSessionTo($6,__t)}catch(__e){return $9.$10("Session "+$6+" was not moved: "+(__e instanceof Error?__e.message:"the app could not move it right now."))}return $9.$11("Session "+$6+" now nests under session "+__t+": its turn ends and reports go to that session from now on, not to you, and it is archived along with that session.",{outcome:"did",subject:$8.title})}/*$ENV{MARKER}*/try{await $3.detachFromParent($6,"agent")}#s'
+    _sp_optional "$build_dir" 'detach_session only moves a session this session started' "$REPARENT_CALL_MARKER" \
+        's#(async function \w+\(\w+,(\w+),\w+,\w+\)\{if\(\w+==="delete_session"\).{0,1500}?return \w+\(\w+,\w+,\w+,\w+,\w+)\)(;let \w+=await \w+\.getSession\(\w+\);if\(!\w+\)return \w+\.\w+\(\w+\?"This session is no longer available)#$1,$2?.to_session_id/*$ENV{MARKER}*/)$3#s'
+    _sp_optional "$build_dir" 'when this session is itself a side session.' "$REPARENT_SCHEMA_MARKER" \
+        's#(session_id:\{type:"string",description:\x27The sessionId of a session this session started, or the literal string "self" when this session is itself a side session\.\x27\})(\},required:\["session_id"\]\})#$1,to_session_id:{type:"string",description:"Optional, not with self: instead of moving it to top level, move the session under this session id (for example the successor you handed over to). Its turn ends and reports then go to that session, and it is archived along with that one ($ENV{MARKER})."}$2#'
+    _sp_optional "$build_dir" 'Use it before archiving this session when a session you started should live on.' "$REPARENT_DESC_MARKER" \
+        's#Use it before archiving this session when a session you started should live on\.#Use it before archiving this session when a session you started should live on. With to_session_id it moves under that session instead (for example your successor after a handoff), which then gets its reports and wakes ($ENV{MARKER}).#'
 }
 
 # _sp_optional <build dir> <fixed-string probe> <marker> <perl substitution> [maybe]
