@@ -1,0 +1,6 @@
+#!/bin/sh
+# vela-ceo-send "<text>": any Desktop session sends a message to the Vela CEO's Vela conversation
+# through the bridge tap (signed Hermes webhook). Sender = this session's Desktop id.
+set -eu
+[ $# -ge 1 ] || { echo 'usage: vela-ceo-send "<text>"' >&2; exit 2; }
+exec node "$(dirname "$0")/cli.js" ceo --from "${VELA_FROM:-${CLAUDE_CODE_HOST_SESSION_ID:-unknown}}" --text "$*"
