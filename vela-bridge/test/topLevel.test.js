@@ -40,7 +40,7 @@ async function setup(desktop, extra = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vela-bridge-'));
   const file = path.join(dir, 'vela-bridge.json');
   fs.writeFileSync(file, JSON.stringify({ port: 0, ...extra }));
-  const server = startTap({ desktop, file, log: () => {} });
+  const server = startTap({ desktop, file, log: () => {}, stateDir: path.dirname(file) });
   await once(server, 'listening');
   const { token } = JSON.parse(fs.readFileSync(file, 'utf8'));
   const call = async (route, body) => {

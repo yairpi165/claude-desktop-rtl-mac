@@ -7,7 +7,8 @@
 //   POST /v1/tool  {as, tool, args}     run one Desktop session tool AS session `as` (a manager):
 //                                       start_session from `as` makes a real child of `as`
 //   POST /v1/wake  {session_id, text}   send a message into a session (wakes it when idle)
-//   POST /v1/ceo   {from, text}         forward a message to the CEO's Vela conversation (Hermes webhook)
+//   POST /v1/ceo   {from, text}         forward a message to the CEO's Vela conversation (VELA-640 inbound
+//                                       route when `ceo.inbound` is set, see inbound.js; else Hermes webhook)
 //   POST /v1/start {title, prompt, section_id?, cwd?, model?, effort?, via?}
 //                                       open a TOP-LEVEL session (the CEO's direct report) the way the
 //                                       sidebar does (session patch 22), gated by the launcher as caller
@@ -22,6 +23,8 @@
 // `ceo.callerId` or nested under one of its reports; never a CEO entry) ends a turn, its last turn
 // report goes to the CEO like /v1/ceo (from = title), with a stable x-request-id per turn so a retry
 // is not a second message. Without `ceo.callerId` or a readable registry nothing is relayed.
+// With `ceo.inbound` set, turn ends and /v1/ceo go through the persistent outbox to the Vela Bridge
+// inbound route (inbound.js: same key until a 200, nothing lost silently, no LLM on the way).
 //
 // Auth: `Authorization: Bearer <token>`; port and token live in
 // ~/Library/Application Support/Claude/vela-bridge.json (mode 0600, created on first start).
@@ -34,6 +37,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { createInboundOutbox, inboundConfigured } = require('./inbound.js');
 
 const DEFAULT_PORT = 47840;
 const MAX_BODY = 256 * 1024;
@@ -213,7 +217,7 @@ function readBody(request) {
  *   callTool(server, tool, args, asSessionId) → result text (throws on refusal)
  *   wake(sessionId, text) → void
  */
-function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch }) {
+function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, outbox = null }) {
   async function runTool(as, tool, args) {
     if (REFUSED_TOOLS.has(tool)) throw new HttpError(403, `${tool} is not available through the bridge; deleting or clearing a session stays with the person at the keyboard`);
     const server = ALLOWED_TOOLS[tool];
@@ -394,7 +398,21 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch }
       if (url.pathname === '/v1/ceo') {
         if (typeof body.text !== 'string' || body.text.trim() === '') throw new HttpError(400, 'text is required');
         const ceo = config.ceo || {};
-        if (typeof ceo.url !== 'string' || typeof ceo.secret !== 'string') throw new HttpError(503, 'no CEO channel configured (ceo.url / ceo.secret in vela-bridge.json)');
+        if (inboundConfigured(ceo)) {
+          if (!outbox) throw new HttpError(503, 'the inbound outbox is not running');
+          const key = typeof body.idempotency_key === 'string' ? body.idempotency_key : `ceo-msg:${crypto.randomUUID()}`;
+          let queued;
+          try {
+            queued = outbox.enqueue({ key, source: String(body.from || 'unknown'), text: body.text });
+          } catch (error) {
+            throw new HttpError(400, error.message);
+          }
+          await outbox.flush();
+          const delivered = !outbox.pending().some((item) => item.key === key);
+          log(`ceo message from ${body.from}: ${delivered ? 'admitted' : 'queued'}`);
+          return send(200, { ok: true, status: delivered ? 'admitted' : 'queued', idempotency_key: key, duplicate: !queued });
+        }
+        if (typeof ceo.url !== 'string' || typeof ceo.secret !== 'string') throw new HttpError(503, 'no CEO channel configured (ceo.inbound, or ceo.url / ceo.secret in vela-bridge.json)');
         await postSigned(ceo.url, ceo.secret, { event_type: 'vela_desktop_message', from: String(body.from || 'unknown'), text: body.text, ts: new Date().toISOString() }, fetchImpl);
         log(`ceo message from ${body.from}`);
         return send(200, { ok: true });
@@ -418,8 +436,13 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch }
  * next ticks (3 tries) with the same request id. Nothing is read while no CEO channel is configured,
  * and a failing Desktop read backs off for a minute.
  */
-function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fetch, readRegistry = readRegistryFile }) {
-  const handled = new Map(); // session id -> last activity handled
+function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fetch, readRegistry = readRegistryFile, outbox = null }) {
+  // session id -> last activity handled; with the outbox it starts from the persisted map (restart safe)
+  const handled = new Map(outbox ? Object.entries(outbox.seen()) : []);
+  const markHandled = (id, activity) => {
+    handled.set(id, activity);
+    if (outbox) outbox.setSeen(id, activity);
+  };
   const pending = new Map(); // request id -> {payload, tries}
   let skip = 0;
   async function flush(ceo) {
@@ -439,7 +462,9 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
   }
   async function tick() {
     const ceo = getConfig().ceo || {};
-    if (ceo.watch === false || typeof ceo.url !== 'string' || typeof ceo.secret !== 'string') return;
+    const inbound = outbox !== null && inboundConfigured(ceo);
+    if (inbound) await outbox.flush(); // retries are due even while Desktop reads fail
+    if (ceo.watch === false || (!inbound && (typeof ceo.url !== 'string' || typeof ceo.secret !== 'string'))) return;
     if (skip > 0) {
       skip -= 1;
       return;
@@ -471,24 +496,31 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
     for (const s of states) {
       const activity = String(s.activity ?? s.lastActivityAt ?? '');
       if (!handled.has(s.id)) {
-        handled.set(s.id, activity);
+        markHandled(s.id, activity);
         continue;
       }
       if (s.running || handled.get(s.id) === activity) continue;
-      handled.set(s.id, activity);
+      markHandled(s.id, activity);
       if (s.state === 'archived' || s.lineageParentId || !s.title.startsWith(prefix) || !inLineage(s.id)) continue;
       const report = (await desktop.turnReport(s.id).catch(() => null)) || (s.lastTurnStopped ? '(turn stopped, no report)' : '(turn ended, no report)');
-      const text = report.slice(0, REPORT_MAX);
       const id = crypto.createHash('sha256').update(`${s.id}:${activity}`).digest('hex').slice(0, 32);
+      if (inbound) {
+        if (outbox.enqueue({ key: id, source: s.title, text: report })) log(`turn end of ${s.id} queued for the CEO`);
+        continue;
+      }
+      const text = report.slice(0, REPORT_MAX);
       if (!pending.has(id)) pending.set(id, { tries: 0, payload: { event_type: 'vela_desktop_message', kind: 'turn_end', session_id: s.id, from: s.title, text, ts: new Date().toISOString() } });
     }
-    if (pending.size > 0) await flush(ceo);
+    if (inbound) {
+      outbox.saveSeen();
+      await outbox.flush();
+    } else if (pending.size > 0) await flush(ceo);
   }
   return { tick };
 }
 
 /** Starts the server on 127.0.0.1 only. Returns the http.Server. */
-function startTap({ desktop, file = configPath(), log = (line) => console.log(`[vela-bridge] ${line}`), watchIntervalMs = 5000 } = {}) {
+function startTap({ desktop, file = configPath(), log = (line) => console.log(`[vela-bridge] ${line}`), watchIntervalMs = 5000, stateDir, fetchImpl = fetch } = {}) {
   let config = loadConfig(file);
   let loadedAt = Date.now();
   const getConfig = () => {
@@ -502,10 +534,16 @@ function startTap({ desktop, file = configPath(), log = (line) => console.log(`[
     }
     return config;
   };
-  const server = http.createServer(createHandler({ desktop, getConfig, log }));
+  let outbox = null;
+  try {
+    outbox = createInboundOutbox({ getCeo: () => getConfig().ceo || {}, ...(stateDir ? { stateDir } : {}), fetchImpl, log });
+  } catch (error) {
+    log(`inbound outbox not started: ${error.message}`);
+  }
+  const server = http.createServer(createHandler({ desktop, getConfig, log, fetchImpl, outbox }));
   server.on('error', (error) => log(`server error: ${error.message}`));
   if (typeof desktop.turnStates === 'function') {
-    const watcher = createTurnWatcher({ desktop, getConfig, log });
+    const watcher = createTurnWatcher({ desktop, getConfig, log, fetchImpl, outbox });
     let busy = false;
     const timer = setInterval(() => {
       if (busy) return;

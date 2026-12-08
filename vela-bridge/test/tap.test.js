@@ -31,7 +31,7 @@ async function setup(extra = {}) {
   const file = path.join(dir, 'vela-bridge.json');
   fs.writeFileSync(file, JSON.stringify({ port: 0, ...extra }));
   const desktop = fakeDesktop();
-  const server = startTap({ desktop, file, log: () => {} });
+  const server = startTap({ desktop, file, log: () => {}, stateDir: path.dirname(file) });
   await once(server, 'listening');
   const port = server.address().port;
   const { token } = JSON.parse(fs.readFileSync(file, 'utf8'));

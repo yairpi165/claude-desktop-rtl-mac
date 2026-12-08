@@ -13,7 +13,7 @@
 
 VELA_BRIDGE="${VELA_BRIDGE-1}"
 VELA_BRIDGE_MARKER="vela bridge loader (local patch)"
-VELA_BRIDGE_FILES="boot.js tap.js desktop.js paths.js"
+VELA_BRIDGE_FILES="boot.js tap.js desktop.js paths.js inbound.js"
 
 # apply_vela_bridge <.vite/build dir>
 apply_vela_bridge() {
