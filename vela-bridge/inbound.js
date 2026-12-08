@@ -28,7 +28,8 @@ const MIN_BACKOFF_MS = 5000;
 const MAX_BACKOFF_MS = 5 * 60 * 1000;
 const HELD_RETRY_MS = 5 * 60 * 1000;
 const GIVE_UP_MS = 24 * 60 * 60 * 1000;
-const TEXT_MAX_BYTES = 15000; // the route takes <= 16 KiB UTF-8
+const TEXT_MAX_BYTES = 16 * 1024; // the route takes <= 16 KiB UTF-8
+const RATE_PAUSE_MS = 60 * 1000; // 429: the route allows 30 requests per agent per minute
 const SOURCE_MAX = 100;
 const KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -94,6 +95,19 @@ function truncateUtf8(text, max = TEXT_MAX_BYTES) {
     out += char;
   }
   return out;
+}
+
+/** Splits `text` into parts of at most `max` UTF-8 bytes, never inside a character; byte for byte when joined. */
+function splitUtf8(text, max = TEXT_MAX_BYTES) {
+  const parts = [];
+  let rest = String(text);
+  while (Buffer.byteLength(rest, 'utf8') > max) {
+    const head = truncateUtf8(rest, max);
+    parts.push(head);
+    rest = rest.slice(head.length);
+  }
+  parts.push(rest);
+  return parts;
 }
 
 function writePrivate(file, data) {
@@ -165,9 +179,14 @@ function createInboundOutbox({ getCeo, stateDir = DEFAULT_STATE_DIR, fetchImpl =
 
   /** Stores one report. Same key twice = one report. Returns false when it was already queued. */
   function enqueue({ key, source, text }) {
-    if (!KEY_RE.test(String(key))) throw new Error('idempotency key must be 1-128 of [A-Za-z0-9._:-]');
-    if (state.items.some((item) => item.key === key)) return false;
-    state.items.push({ key, source: sanitizeSource(source), text: truncateUtf8(text), queuedAt: now(), tries: 0, nextAt: now() });
+    if (!KEY_RE.test(String(key)) || String(key).length > 120) throw new Error('idempotency key must be 1-120 of [A-Za-z0-9._:-]');
+    if (state.items.some((item) => item.key === key || item.key.startsWith(`${key}:`))) return false;
+    // A report over the route's limit goes as parts `<key>:1..n` (the route's key charset has no '#').
+    const parts = splitUtf8(String(text));
+    const at = now();
+    parts.forEach((part, i) => {
+      state.items.push({ key: parts.length === 1 ? key : `${key}:${i + 1}`, source: sanitizeSource(source), text: part, queuedAt: at, tries: 0, nextAt: at });
+    });
     save();
     writeStatus();
     return true;
@@ -228,8 +247,15 @@ function createInboundOutbox({ getCeo, stateDir = DEFAULT_STATE_DIR, fetchImpl =
         continue;
       }
       if (DEAD.has(result.status)) {
-        deadLetter(item, `route answered ${item.lastError}`);
+        deadLetter(item, result.status === 409 ? `route answered ${item.lastError}: same key, other body (a bridge bug)` : `route answered ${item.lastError}`);
         continue;
+      }
+      if (result.status === 429) {
+        // Per-agent limit: pause this report and every other due one for a minute.
+        const until = now() + Math.max(RATE_PAUSE_MS, Math.min(MIN_BACKOFF_MS * 2 ** (item.tries - 1), MAX_BACKOFF_MS));
+        for (const other of due) if (state.items.includes(other) && other.nextAt <= now()) other.nextAt = until;
+        log(`inbound: rate limited by the route; reports paused for ${Math.round((until - now()) / 1000)} s`);
+        break;
       }
       if (now() - item.queuedAt >= GIVE_UP_MS) {
         deadLetter(item, `no 200 in 24 h (last: ${item.lastError})`);

@@ -121,8 +121,11 @@ test('202 / 503 / 429 / network: kept, retried with the SAME key after a growing
   await outbox.flush(); // backoff is 10 s now: not due
   assert.equal(route.requests.length, 2);
   c.advance(1);
-  await outbox.flush(); // 429
-  c.advance(20000);
+  await outbox.flush(); // 429: paused a minute
+  c.advance(59999);
+  await outbox.flush();
+  assert.equal(route.requests.length, 3);
+  c.advance(1);
   await outbox.flush(); // 200
   assert.equal(route.requests.length, 4);
   assert.deepEqual(new Set(route.requests.map((r) => r.body.idempotency_key)), new Set(['k2']));
@@ -133,6 +136,28 @@ test('202 / 503 / 429 / network: kept, retried with the SAME key after a growing
   c.advance(1);
   await outbox.flush();
   assert.match(outbox.pending()[0].lastError, /network/);
+});
+
+test('a report over 16 KiB goes as byte-exact parts <key>:1..n; a 429 pauses every due report', async () => {
+  const route = await fakeRoute();
+  const { dir, tokenFile } = tmpState();
+  const { outbox, c } = make({ route, dir, tokenFile });
+  const big = 'א'.repeat(9000) + '🚀' + 'b'.repeat(3); // 18007 bytes
+  assert.equal(outbox.enqueue({ key: 'big', source: 's', text: big }), true);
+  assert.equal(outbox.enqueue({ key: 'big', source: 's', text: big }), false);
+  outbox.enqueue({ key: 'next', source: 's', text: 'n' });
+  route.answers.push([200, { status: 'admitted' }], [429, { error: 'rate_limited' }]);
+  await outbox.flush();
+  assert.deepEqual(route.requests.map((r) => r.body.idempotency_key), ['big:1', 'big:2']);
+  assert.ok(route.requests.every((r) => Buffer.byteLength(r.body.text) <= 16 * 1024));
+  c.advance(59999);
+  await outbox.flush();
+  assert.equal(route.requests.length, 2, 'nothing during the pause, not even the other report');
+  c.advance(1);
+  await outbox.flush();
+  assert.deepEqual(route.requests.map((r) => r.body.idempotency_key), ['big:1', 'big:2', 'big:2', 'next']);
+  assert.equal(route.requests[0].body.text + route.requests[2].body.text, big);
+  route.server.close();
 });
 
 test('401 / 403 / 404: held (not dropped), alert line + status; sent after the token is fixed; alert cleared', async () => {
