@@ -217,7 +217,35 @@ function readBody(request) {
  *   callTool(server, tool, args, asSessionId) → result text (throws on refusal)
  *   wake(sessionId, text) → void
  */
-function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, outbox = null }) {
+// Read-only session tools any caller may run as any session.
+const READ_ONLY_TOOLS = new Set(['get_usage', 'list_sessions', 'get_session', 'list_sections']);
+
+/**
+ * Caller scope: a request that does not say `x-vela-caller: dispatcher` acts for the CEO (`ceo.callerId`),
+ * so the sessions it acts as or on (`/v1/tool` as + args.session_id, `/v1/wake`, `/v1/start` via,
+ * `/v1/reparent`, `/v1/section`) must be in the CEO's registry lineage. The company CEO's lineage is its
+ * whole registered tree; the Lab CEO's is its probes. Without `ceo.callerId` nothing is scoped (no CEO
+ * uses the bridge). A guardrail against an agent acting outside its tree, not a security boundary: every
+ * caller shares the bearer token.
+ */
+function scopeCheck(config, headers, readRegistry) {
+  const ceo = config.ceo || {};
+  if (headers['x-vela-caller'] === 'dispatcher' || typeof ceo.callerId !== 'string' || ceo.callerId === '') return () => {};
+  let lineage;
+  return (id, what) => {
+    if (id === undefined || id === null) return;
+    if (lineage === undefined) {
+      try {
+        lineage = ceoLineage(readRegistry(typeof ceo.registryFile === 'string' ? ceo.registryFile : DEFAULT_REGISTRY), ceo.callerId);
+      } catch (error) {
+        throw new HttpError(403, `${what} refused: the launcher registry is unreadable (${error.message})`);
+      }
+    }
+    if (typeof id !== 'string' || !lineage.has(id)) throw new HttpError(403, `${what} refused: ${id} is not in the lineage of ${ceo.callerId}`);
+  };
+}
+
+function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, outbox = null, readRegistry = readRegistryFile }) {
   async function runTool(as, tool, args) {
     if (REFUSED_TOOLS.has(tool)) throw new HttpError(403, `${tool} is not available through the bridge; deleting or clearing a session stays with the person at the keyboard`);
     const server = ALLOWED_TOOLS[tool];
@@ -367,6 +395,18 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
       }
       if (request.method !== 'POST') throw new HttpError(404, 'not found');
       const body = await readBody(request);
+      const inScope = scopeCheck(config, request.headers, readRegistry);
+      if (url.pathname === '/v1/tool' && !READ_ONLY_TOOLS.has(body.tool)) {
+        inScope(body.as, `${body.tool} as`);
+        if (body.args && typeof body.args === 'object') inScope(body.args.session_id, `${body.tool} on`);
+      }
+      if (url.pathname === '/v1/wake') inScope(body.session_id, 'wake of');
+      if (url.pathname === '/v1/start' && typeof body.via === 'string') inScope(body.via, 'start via');
+      if (url.pathname === '/v1/reparent') {
+        inScope(body.session_id, 'reparent of');
+        inScope(body.to_session_id, 'reparent to');
+      }
+      if (url.pathname === '/v1/section') for (const id of Array.isArray(body.session_ids) ? body.session_ids : []) inScope(id, 'section move of');
       if (url.pathname === '/v1/tool') {
         const text = await runTool(body.as, body.tool, body.args);
         log(`tool ${body.tool} as ${body.as}`);

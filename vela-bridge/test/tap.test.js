@@ -35,10 +35,10 @@ async function setup(extra = {}) {
   await once(server, 'listening');
   const port = server.address().port;
   const { token } = JSON.parse(fs.readFileSync(file, 'utf8'));
-  const call = async (method, route, body, auth = token) => {
+  const call = async (method, route, body, auth = token, headers = {}) => {
     const response = await fetch(`http://127.0.0.1:${port}${route}`, {
       method,
-      headers: { authorization: `Bearer ${auth}`, 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${auth}`, 'content-type': 'application/json', ...headers },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     return { status: response.status, body: await response.json() };
@@ -126,6 +126,36 @@ test('wakes a session and forwards a signed message to the CEO webhook', async (
   assert.equal(JSON.parse(body).text, 'blocked on PR 12');
   server.close();
   hook.close();
+});
+
+test('caller scope: with ceo.callerId, tool-as / wake / start via / reparent / section act only inside the CEO lineage; the dispatcher and read-only tools are not scoped', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vela-reg-'));
+  const registryFile = path.join(dir, 'registry.json');
+  fs.writeFileSync(registryFile, JSON.stringify({ version: 1, sessions: [
+    { id: 'hermes:vela-lab', kind: 'ceo', parentId: '', state: 'open' },
+    { id: CHILD, kind: 'worker', parentId: 'hermes:vela-lab', state: 'open' },
+    { id: MANAGER, kind: 'ceo', parentId: '', state: 'open' },
+  ] }));
+  const { desktop, server, call } = await setup({ ceo: { callerId: 'hermes:vela-lab', registryFile } });
+  assert.equal((await call('POST', '/v1/wake', { session_id: CHILD, text: 'in lineage' })).status, 200);
+  const outside = await call('POST', '/v1/wake', { session_id: MANAGER, text: 'outside' });
+  assert.equal(outside.status, 403);
+  assert.match(outside.body.error, /not in the lineage of hermes:vela-lab/);
+  assert.equal((await call('POST', '/v1/wake', { session_id: MANAGER, text: 'dispatcher' }, undefined, { 'x-vela-caller': 'dispatcher' })).status, 200);
+  assert.equal((await call('POST', '/v1/tool', { as: MANAGER, tool: 'start_session', args: { title: 'Vela OSS Builder A 9', prompt: 'x' } })).status, 403);
+  assert.equal((await call('POST', '/v1/tool', { as: CHILD, tool: 'archive_session', args: { session_id: CHILD } })).status, 200);
+  assert.equal((await call('POST', '/v1/tool', { as: CHILD, tool: 'archive_session', args: { session_id: MANAGER } })).status, 403);
+  assert.equal((await call('POST', '/v1/tool', { as: MANAGER, tool: 'get_usage', args: {} })).status, 200);
+  assert.equal((await call('POST', '/v1/start', { title: 'Vela OSS Probe 9', prompt: 'x', via: MANAGER })).status, 403);
+  assert.equal((await call('POST', '/v1/reparent', { session_id: CHILD, to_session_id: MANAGER })).status, 403);
+  assert.equal((await call('POST', '/v1/section', { session_ids: [CHILD, MANAGER], section_id: 'cg-1' })).status, 403);
+  assert.deepEqual(desktop.calls.filter((c) => c.wake).map((c) => c.text), ['in lineage', 'dispatcher']);
+  assert.ok(!desktop.calls.some((c) => c.tool === 'start_session' || (c.tool === 'archive_session' && c.args.session_id === MANAGER)));
+  fs.rmSync(registryFile);
+  const unreadable = await call('POST', '/v1/wake', { session_id: CHILD, text: 'no registry' });
+  assert.equal(unreadable.status, 403);
+  assert.match(unreadable.body.error, /registry is unreadable/);
+  server.close();
 });
 
 test('says clearly when no CEO channel is configured', async () => {
