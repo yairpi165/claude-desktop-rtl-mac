@@ -154,7 +154,9 @@ test('turn watcher: a top-level session in the CEO lineage that ends a turn send
   const watcher = createTurnWatcher({ desktop, getConfig: () => config, readRegistry: () => registry });
   await watcher.tick(); // seeds
   now = [row(LEAD, 'Vela OSS Core lead 1', null, 2), row(WORKER, 'Vela OSS Core dev 1', LEAD, 2), row(CHILD, 'Notes', null, 2)];
-  await watcher.tick(); // a short turn ended between ticks (idle -> idle, new activity); first post fails
+  await watcher.tick(); // a short turn ended between ticks (idle -> idle, new activity): settling
+  assert.equal(received.length, 0);
+  await watcher.tick(); // confirmed on the next read; first post fails
   assert.equal(received.length, 0);
   await watcher.tick(); // retried with the same id
   await watcher.tick(); // nothing new
@@ -166,7 +168,8 @@ test('turn watcher: a top-level session in the CEO lineage that ends a turn send
   now = [row(LEAD, 'Vela OSS Core lead 1', null, 3, true)];
   await watcher.tick(); // running with a queued follow-up: not yet
   now = [row(LEAD, 'Vela OSS Core lead 1', null, 3)];
-  await watcher.tick(); // idle now, activity 3 not handled yet: sent
+  await watcher.tick(); // idle now, activity 3 not handled yet: settling
+  await watcher.tick(); // still idle with activity 3: sent
   assert.equal(received.length, 2);
   hook.close();
 });
@@ -220,6 +223,34 @@ test('turn watcher: the first successful read seeds every session, also when the
   assert.equal(sent.length, 0);
 });
 
+test('turn watcher: a wake that bumps an idle session before it runs does not resend its old report under a new key', async () => {
+  const sent = [];
+  const row = (activity, running = false) => ({ id: WORKER, title: 'Vela OSS Probe 1', state: running ? 'running' : 'idle', lineageParentId: null, running, activity, lastTurnStopped: false });
+  let now = [row(1)];
+  let report = 'question';
+  const desktop = { turnStates: async () => now, turnReport: async () => report };
+  const config = { ceo: { callerId: 'hermes:vela-lab', url: 'http://127.0.0.1:1/p/vela-lab/webhooks/vela-ceo', secret: 's' } };
+  const registry = { version: 1, sessions: [{ id: 'hermes:vela-lab', kind: 'ceo', parentId: '', state: 'open' }, { id: WORKER, kind: 'worker', parentId: 'hermes:vela-lab', state: 'open' }] };
+  const fetchImpl = async (_url, init) => {
+    sent.push(JSON.parse(init.body).text);
+    return new Response('{}', { status: 200 });
+  };
+  const watcher = createTurnWatcher({ desktop, getConfig: () => config, readRegistry: () => registry, fetchImpl });
+  await watcher.tick(); // seeds
+  now = [row(2)];
+  await watcher.tick();
+  await watcher.tick(); // the question turn: sent once
+  now = [row(3)]; // the wake lands: activity bumped, not running yet
+  await watcher.tick();
+  now = [row(3, true)]; // now it runs
+  await watcher.tick();
+  report = 'answer';
+  now = [row(4)];
+  await watcher.tick();
+  await watcher.tick();
+  assert.deepEqual(sent, ['question', 'answer']);
+});
+
 test('ceoLineage: open entries whose parent chain reaches the CEO caller; never a CEO entry, a closed link or a loop', () => {
   const CEO = 'hermes:vela-lab';
   const entry = (id, parentId, kind = 'worker', state = 'open') => ({ id, parentId, kind, state });
@@ -270,7 +301,8 @@ test('turn watcher: the CEO itself, sessions outside its lineage, and every sess
     now = rows(1);
     await watcher.tick();
     now = rows(2);
-    await watcher.tick();
+    await watcher.tick(); // idle with new activity: settling
+    await watcher.tick(); // same on the next read: a turn end
   };
   await run({ ceo: { url, secret: 's', callerId: 'hermes:vela-lab' } }, () => registry);
   assert.deepEqual(received.map((r) => r.from), ['Vela OSS Builder Z 3'], 'only the Hermes CEO lineage: not CEO 2, not CEO 2 reports');

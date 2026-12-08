@@ -521,6 +521,8 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
   // A session first seen idle whose last activity is after the previous successful read appeared and ended its
   // first turn between two reads (a fast probe): that is a turn end, not a seed. The first read seeds everything.
   let lastReadAt = null;
+  // session id -> activity seen idle once and not yet confirmed by the next read
+  const settling = new Map();
   const markHandled = (id, activity) => {
     handled.set(id, activity);
     if (outbox) outbox.setSeen(id, activity);
@@ -587,7 +589,18 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
           continue;
         }
       }
-      if (s.running || handled.get(s.id) === activity) continue;
+      if (s.running) {
+        settling.delete(s.id);
+        continue;
+      }
+      if (handled.get(s.id) === activity) continue;
+      // A wake bumps the activity of an idle session before it shows running: only an idle state with the same
+      // new activity on two reads in a row is a turn end, else the old report would go again under a new key.
+      if (settling.get(s.id) !== activity) {
+        settling.set(s.id, activity);
+        continue;
+      }
+      settling.delete(s.id);
       markHandled(s.id, activity);
       if (s.state === 'archived' || s.lineageParentId || !s.title.startsWith(prefix) || !inLineage(s.id)) continue;
       const report = (await desktop.turnReport(s.id).catch(() => null)) || (s.lastTurnStopped ? '(turn stopped, no report)' : '(turn ended, no report)');

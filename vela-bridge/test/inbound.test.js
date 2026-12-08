@@ -294,7 +294,8 @@ test('turn watcher with ceo.inbound: turn end queued + sent raw; a turn that end
   const w1 = createTurnWatcher({ desktop, getConfig: () => ({ ceo }), readRegistry: () => registry, outbox: outbox1 });
   await w1.tick(); // seeds (persisted)
   now = [row(2)];
-  await w1.tick();
+  await w1.tick(); // settling
+  await w1.tick(); // confirmed: sent
   assert.equal(route.requests.length, 1);
   assert.equal(route.requests[0].body.text, report); // byte-exact, no LLM, no prefix
   assert.equal(route.requests[0].body.source, 'Vela OSS Core lead 1');
@@ -303,7 +304,8 @@ test('turn watcher with ceo.inbound: turn end queued + sent raw; a turn that end
   now = [row(3)];
   const outbox2 = createInboundOutbox({ getCeo: () => ceo, stateDir: dir });
   const w2 = createTurnWatcher({ desktop, getConfig: () => ({ ceo }), readRegistry: () => registry, outbox: outbox2 });
-  await w2.tick();
+  await w2.tick(); // settling (the confirmation is per process)
+  await w2.tick(); // confirmed: sent
   assert.equal(route.requests.length, 2);
   await w2.tick();
   assert.equal(route.requests.length, 2); // nothing twice
