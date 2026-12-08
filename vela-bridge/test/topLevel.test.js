@@ -171,6 +171,34 @@ test('turn watcher: a top-level session in the CEO lineage that ends a turn send
   hook.close();
 });
 
+test('turn watcher: a new session whose first turn ends between two ticks is reported once; a session idle since before the start is only seeded', async () => {
+  const sent = [];
+  const hook = http.createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => (body += chunk));
+    request.on('end', () => {
+      sent.push(JSON.parse(body));
+      response.end('{}');
+    });
+  });
+  hook.listen(0, '127.0.0.1');
+  await once(hook, 'listening');
+  const row = (id, title, activity) => ({ id, title, state: 'idle', lineageParentId: null, running: false, activity, lastTurnStopped: false });
+  let now = [row(LEAD, 'Vela OSS Core lead 1', 500)];
+  const desktop = { turnStates: async () => now, turnReport: async (id) => `report of ${id}` };
+  const config = { ceo: { url: `http://127.0.0.1:${hook.address().port}/p/vela-lab/webhooks/vela-ceo`, secret: 's', callerId: 'hermes:vela-lab' } };
+  const registry = { version: 1, sessions: [{ id: 'hermes:vela-lab', kind: 'ceo', parentId: '', state: 'open' }, { id: LEAD, kind: 'permanent', parentId: 'hermes:vela-lab', state: 'open' }, { id: WORKER, kind: 'worker', parentId: 'hermes:vela-lab', state: 'open' }, { id: CHILD, kind: 'worker', parentId: 'hermes:vela-lab', state: 'open' }] };
+  const watcher = createTurnWatcher({ desktop, getConfig: () => config, readRegistry: () => registry, now: () => 1000 });
+  await watcher.tick(); // LEAD idle since before the start: seeded, not sent
+  assert.equal(sent.length, 0);
+  now = [row(LEAD, 'Vela OSS Core lead 1', 500), row(WORKER, 'Vela OSS Probe 1', new Date(1500).toISOString()), row(CHILD, 'Vela OSS Probe 2', 900)];
+  await watcher.tick(); // WORKER appeared and finished after the start (ISO activity): sent; CHILD's activity is older: seeded
+  await watcher.tick(); // nothing new
+  assert.deepEqual(sent.map((p) => p.from), ['Vela OSS Probe 1']);
+  assert.equal(sent[0].text, `report of ${WORKER}`);
+  hook.close();
+});
+
 test('ceoLineage: open entries whose parent chain reaches the CEO caller; never a CEO entry, a closed link or a loop', () => {
   const CEO = 'hermes:vela-lab';
   const entry = (id, parentId, kind = 'worker', state = 'open') => ({ id, parentId, kind, state });

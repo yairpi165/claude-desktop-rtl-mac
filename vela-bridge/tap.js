@@ -431,14 +431,18 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
  * Desktop already reports side sessions to their parent), is not archived, is in the CEO's lineage
  * (`ceoLineage`, registry read when a turn end is seen) and, when `ceo.watchTitlePrefix` is set, its
  * title starts with it. A turn end = the session is idle and its last activity differs from the last one handled
- * (seeded when the session is first seen), so short turns between ticks and queued follow-ups are not
+ * (seeded when the session is first seen, unless it is idle with activity after the watcher started: a new
+ * session whose first turn ended between two ticks), so short turns between ticks and queued follow-ups are not
  * missed. The report is the session's last turn report (transcript). A failed post is retried on the
  * next ticks (3 tries) with the same request id. Nothing is read while no CEO channel is configured,
  * and a failing Desktop read backs off for a minute.
  */
-function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fetch, readRegistry = readRegistryFile, outbox = null }) {
+function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fetch, readRegistry = readRegistryFile, outbox = null, now = Date.now }) {
   // session id -> last activity handled; with the outbox it starts from the persisted map (restart safe)
   const handled = new Map(outbox ? Object.entries(outbox.seen()) : []);
+  // A session first seen idle whose last activity is after this moment appeared and ended its first turn
+  // between two ticks (a fast probe): that is a turn end, not a seed.
+  const startedAt = now();
   const markHandled = (id, activity) => {
     handled.set(id, activity);
     if (outbox) outbox.setSeen(id, activity);
@@ -496,8 +500,11 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
     for (const s of states) {
       const activity = String(s.activity ?? s.lastActivityAt ?? '');
       if (!handled.has(s.id)) {
-        markHandled(s.id, activity);
-        continue;
+        const at = typeof s.activity === 'number' ? s.activity : Date.parse(activity);
+        if (s.running || !Number.isFinite(at) || at < startedAt) {
+          markHandled(s.id, activity);
+          continue;
+        }
       }
       if (s.running || handled.get(s.id) === activity) continue;
       markHandled(s.id, activity);
