@@ -3,6 +3,10 @@
 // vela-bridge CLI: talks to the tap in the running patched Claude Desktop.
 //   vela-bridge sessions
 //   vela-bridge start --as <manager id> --title "Vela OSS <role> <n>" --prompt "<brief>" [--cwd DIR] [--model ID] [--effort LEVEL]
+//   vela-bridge start --section <section id> --title … --prompt … [--via <starter id>] [--cwd --model --effort]
+//                     (no --as: a top-level session for the CEO, filed into the section)
+//   vela-bridge reparent --session <id> --to <new parent id>   (or --top to un-nest)
+//   vela-bridge section  --session <id>[,<id>…] --section <section id>
 //   vela-bridge tool  --as <session id> --tool <name> --args '<json>'
 //   vela-bridge wake  --session <id> --text "<message>"
 //   vela-bridge ceo   --from "<session title>" --text "<message>"      (message to the CEO in Vela)
@@ -30,7 +34,8 @@ async function main(argv) {
     options: {
       as: { type: 'string' }, tool: { type: 'string' }, args: { type: 'string' }, session: { type: 'string' }, text: { type: 'string' },
       from: { type: 'string' }, title: { type: 'string' }, prompt: { type: 'string' }, cwd: { type: 'string' }, model: { type: 'string' },
-      effort: { type: 'string' }, background: { type: 'string' },
+      effort: { type: 'string' }, background: { type: 'string' }, section: { type: 'string' }, via: { type: 'string' }, to: { type: 'string' },
+      top: { type: 'boolean' },
     },
   });
   switch (command) {
@@ -40,13 +45,33 @@ async function main(argv) {
       return 0;
     }
     case 'start': {
-      if (!values.as || !values.title || !values.prompt) throw new Error('start needs --as, --title and --prompt');
+      if (!values.title || !values.prompt) throw new Error('start needs --title and --prompt, and --as (a child) or --section (top-level)');
+      if (!values.as) {
+        const body = { title: values.title, prompt: values.prompt };
+        for (const key of ['cwd', 'model', 'effort', 'background', 'via']) if (values[key]) body[key] = values[key];
+        if (values.section) body.section_id = values.section;
+        const result = await call('POST', '/v1/start', body);
+        console.log(`Started top-level session ${result.session_id} ("${values.title}").`);
+        for (const warning of result.warnings || []) console.log(`warning: ${warning}`);
+        return 0;
+      }
       const args = {
         initiation: 'user_asked', context: 'fresh', title: values.title, prompt: values.prompt,
         background: values.background || `Opened through the Vela bridge for its manager. ${values.title} works by its role charter and reports to its manager at the end of every turn.`,
       };
       for (const key of ['cwd', 'model', 'effort']) if (values[key]) args[key] = values[key];
       console.log((await call('POST', '/v1/tool', { as: values.as, tool: 'start_session', args })).text);
+      return 0;
+    }
+    case 'reparent': {
+      if (!values.session || (!values.to && !values.top)) throw new Error('reparent needs --session and --to <parent id> (or --top)');
+      await call('POST', '/v1/reparent', { session_id: values.session, to_session_id: values.top ? null : values.to });
+      console.log(values.top ? `${values.session} is top-level` : `${values.session} is now under ${values.to}`);
+      return 0;
+    }
+    case 'section': {
+      if (!values.session || !values.section) throw new Error('section needs --session and --section');
+      console.log((await call('POST', '/v1/section', { session_ids: values.session.split(','), section_id: values.section })).text);
       return 0;
     }
     case 'tool': {
@@ -67,7 +92,7 @@ async function main(argv) {
       return 0;
     }
     default:
-      console.error('usage: vela-bridge sessions | start --as --title --prompt [--cwd --model --effort] | tool --as --tool [--args] | wake --session --text | ceo [--from] --text');
+      console.error('usage: vela-bridge sessions | start (--as <id> | --section <id> [--via <id>]) --title --prompt [--cwd --model --effort] | reparent --session (--to <id> | --top) | section --session <ids> --section <id> | tool --as --tool [--args] | wake --session --text | ceo [--from] --text');
       return 2;
   }
 }

@@ -156,10 +156,12 @@ test('tells the gate when a start fails, and gates renames', async () => {
   assert.equal(renamed.status, 403);
   await new Promise((resolve) => setTimeout(resolve, 300));
   const events = fs.readFileSync(gateLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).map((line) => `${line.hook_event_name} ${line.tool_name}`);
-  assert.deepEqual(events, [
-    'PreToolUse mcp__ccd_session__start_session',
+  server.close();
+  // The failure hook is fire-and-forget, so it may land after the next call's PreToolUse.
+  assert.deepEqual([...events].sort(), [
     'PostToolUseFailure mcp__ccd_session__start_session',
+    'PreToolUse mcp__ccd_session__start_session',
     'PreToolUse mcp__ccd_session_mgmt__set_session_title',
   ]);
-  server.close();
+  assert.equal(events[0], 'PreToolUse mcp__ccd_session__start_session');
 });

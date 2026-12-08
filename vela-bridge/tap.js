@@ -8,6 +8,17 @@
 //                                       start_session from `as` makes a real child of `as`
 //   POST /v1/wake  {session_id, text}   send a message into a session (wakes it when idle)
 //   POST /v1/ceo   {from, text}         forward a message to the CEO's Vela conversation (Hermes webhook)
+//   POST /v1/start {title, prompt, section_id?, via?, cwd?, model?, effort?}
+//                                       open a TOP-LEVEL session (the CEO's direct report): start_session as
+//                                       `via` (config `starter` when omitted, through the launcher gate),
+//                                       detach_session to the top level, move_sessions into section_id
+//   POST /v1/reparent {session_id, to_session_id|null}
+//                                       Desktop's "Nest under" (display parent; null = un-nest), no cycles
+//   POST /v1/section  {session_ids, section_id}
+//                                       Desktop's "Move to section" (ccd_sidebar move_sessions; needs the app window)
+// Turn-end watcher: when a top-level session whose title starts with `ceo.watchTitlePrefix`
+// ("Vela OSS " by default) ends a turn, its last turn report goes to the CEO like /v1/ceo
+// (from = title), with a stable x-request-id per turn so a retry is not a second message.
 //
 // Auth: `Authorization: Bearer <token>`; port and token live in
 // ~/Library/Application Support/Claude/vela-bridge.json (mode 0600, created on first start).
@@ -37,11 +48,17 @@ const ALLOWED_TOOLS = {
   unarchive_session: 'ccd_session_mgmt',
   stop_session: 'ccd_session_mgmt',
   get_usage: 'ccd_session_mgmt', // read-only: plan limits (the usage card) and a session's context
+  detach_session: 'ccd_session_mgmt', // to the top level, or under another side-session parent (patch 21)
+  list_sections: 'ccd_sidebar',
+  move_sessions: 'ccd_sidebar',
 };
 const REFUSED_TOOLS = new Set(['delete_session', 'clear_session']);
 /** Tools the launcher gate sees before (may deny / rewrite) and after (records) they run. */
 const GATED_BEFORE = new Set(['start_session', 'set_session_title', 'unarchive_session']);
-const GATED_AFTER = new Set(['start_session', 'archive_session', 'unarchive_session']);
+const GATED_AFTER = new Set(['start_session', 'archive_session', 'unarchive_session', 'detach_session']);
+const SESSION_ID = /local_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
+const REPORT_MAX = 1500;
+const DEFAULT_WATCH_PREFIX = 'Vela OSS ';
 
 const { configPath } = require('./paths.js');
 
@@ -104,7 +121,7 @@ function runGate(command, input, timeoutMs = 15000) {
 }
 
 /** Hermes Generic-V2 signed webhook POST (same signature the September bridge used). */
-async function postSigned(url, secret, payload, fetchImpl = fetch) {
+async function postSigned(url, secret, payload, fetchImpl = fetch, requestId = crypto.randomUUID()) {
   const body = JSON.stringify(payload);
   const ts = String(Math.floor(Date.now() / 1000));
   const signature = crypto.createHmac('sha256', secret).update(`${ts}.${body}`).digest('hex');
@@ -114,7 +131,7 @@ async function postSigned(url, secret, payload, fetchImpl = fetch) {
       'content-type': 'application/json',
       'x-webhook-timestamp': ts,
       'x-webhook-signature-v2': signature,
-      'x-request-id': crypto.randomUUID(),
+      'x-request-id': requestId,
     },
     body,
     signal: AbortSignal.timeout(15000),
@@ -189,6 +206,67 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch }
     return text;
   }
 
+  async function gateAfter(as, toolName, input, text) {
+    const config = getConfig();
+    const gate = Array.isArray(config.gate) && config.gate.length > 0 ? config.gate : null;
+    if (!gate) return;
+    runGate(gate, { hook_event_name: 'PostToolUse', tool_name: toolName, tool_input: input, tool_response: text, vela_caller_id: as }).catch((error) => log(`gate PostToolUse failed: ${error.message}`));
+  }
+
+  async function reparent(sessionId, toId) {
+    if (typeof sessionId !== 'string' || !(await desktop.sessionExists(sessionId))) throw new HttpError(404, `session "${sessionId}" not found`);
+    if (toId !== null) {
+      if (typeof toId !== 'string' || !(await desktop.sessionExists(toId))) throw new HttpError(404, `session "${toId}" (to_session_id) not found`);
+      const parents = new Map((await desktop.listSessions()).map((s) => [s.id, s.parentId]));
+      for (let at = toId, hops = 0; at; at = parents.get(at), hops++) {
+        if (at === sessionId || hops > 1000) throw new HttpError(409, `moving ${sessionId} under ${toId} would make a loop`);
+      }
+    }
+    try {
+      await desktop.setDisplayParent(sessionId, toId);
+    } catch (error) {
+      throw new HttpError(409, error instanceof Error ? error.message : String(error));
+    }
+    await gateAfter(sessionId, 'mcp__vela_bridge__reparent', { session_id: sessionId, to_session_id: toId }, 'done');
+  }
+
+  async function moveToSection(sessionIds, sectionId) {
+    if (!Array.isArray(sessionIds) || sessionIds.length === 0 || !sessionIds.every((id) => typeof id === 'string')) throw new HttpError(400, 'session_ids must list at least one session id');
+    if (typeof sectionId !== 'string' || sectionId === '') throw new HttpError(400, 'section_id is required (a section id, or "sessions" for no section)');
+    try {
+      return await runTool(sessionIds[0], 'move_sessions', { session_ids: sessionIds, section_id: sectionId });
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(409, `${error instanceof Error ? error.message : String(error)} (moving to a section needs the Claude window open)`);
+    }
+  }
+
+  async function startTopLevel(body) {
+    const config = getConfig();
+    const via = typeof body.via === 'string' ? body.via : config.starter;
+    if (typeof via !== 'string') throw new HttpError(400, 'no starter session: pass "via" or set "starter" (a session id) in vela-bridge.json');
+    if (typeof body.title !== 'string' || typeof body.prompt !== 'string' || body.title.trim() === '' || body.prompt.trim() === '') throw new HttpError(400, 'title and prompt are required');
+    const args = { initiation: 'user_asked', context: 'fresh', title: body.title, prompt: body.prompt, background: typeof body.background === 'string' ? body.background : `Opened through the Vela bridge for the Vela CEO. ${body.title} works by its role charter and reports at the end of every turn.` };
+    for (const key of ['cwd', 'model', 'effort']) if (typeof body[key] === 'string') args[key] = body[key];
+    const text = await runTool(via, 'start_session', args);
+    const child = (text.match(SESSION_ID) || []).find((id) => id !== via);
+    if (!child) throw new HttpError(502, `started, but no session id in Desktop's answer: ${text.slice(0, 300)}`);
+    try {
+      await runTool(via, 'detach_session', { session_id: child });
+    } catch (error) {
+      throw new HttpError(409, `started ${child} under ${via}, but moving it to the top level failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const warnings = [];
+    if (typeof body.section_id === 'string' && body.section_id !== '') {
+      try {
+        await moveToSection([child], body.section_id);
+      } catch (error) {
+        warnings.push(`not filed into section ${body.section_id}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return { session_id: child, warnings };
+  }
+
   return async function handle(request, response) {
     const send = (status, value) => {
       response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
@@ -215,6 +293,21 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch }
         log(`wake ${body.session_id}`);
         return send(200, { ok: true });
       }
+      if (url.pathname === '/v1/start') {
+        const result = await startTopLevel(body);
+        log(`start top-level ${result.session_id}`);
+        return send(200, { ok: true, ...result });
+      }
+      if (url.pathname === '/v1/reparent') {
+        await reparent(body.session_id, body.to_session_id === undefined ? null : body.to_session_id);
+        log(`reparent ${body.session_id} -> ${body.to_session_id ?? 'top'}`);
+        return send(200, { ok: true });
+      }
+      if (url.pathname === '/v1/section') {
+        const text = await moveToSection(body.session_ids, body.section_id);
+        log(`section ${body.section_id} <- ${body.session_ids.length}`);
+        return send(200, { ok: true, text });
+      }
       if (url.pathname === '/v1/ceo') {
         if (typeof body.text !== 'string' || body.text.trim() === '') throw new HttpError(400, 'text is required');
         const ceo = config.ceo || {};
@@ -232,8 +325,54 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch }
   };
 }
 
+/**
+ * Watches turn ends: a session that was running and is now idle, top-level, not archived, whose
+ * title starts with the prefix, gets its last turn report sent to the CEO channel. The first tick only
+ * records states. A failed post is retried on the next ticks (3 tries) with the same request id.
+ */
+function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fetch }) {
+  let previous = null;
+  const pending = new Map(); // request id -> {payload, tries}
+  const sent = new Set();
+  async function flush(ceo) {
+    for (const [id, item] of pending) {
+      try {
+        await postSigned(ceo.url, ceo.secret, item.payload, fetchImpl, id);
+        pending.delete(id);
+        sent.add(id);
+        log(`turn end of ${item.payload.session_id} sent to the CEO`);
+      } catch (error) {
+        item.tries += 1;
+        if (item.tries >= 3) {
+          pending.delete(id);
+          log(`turn end of ${item.payload.session_id} dropped after 3 tries: ${error.message}`);
+        }
+      }
+    }
+  }
+  async function tick() {
+    const config = getConfig();
+    const ceo = config.ceo || {};
+    const states = await desktop.turnStates();
+    const before = previous;
+    previous = new Map(states.map((s) => [s.id, s.running]));
+    if (before === null || ceo.watch === false || typeof ceo.url !== 'string' || typeof ceo.secret !== 'string') return;
+    const prefix = typeof ceo.watchTitlePrefix === 'string' ? ceo.watchTitlePrefix : DEFAULT_WATCH_PREFIX;
+    for (const s of states) {
+      if (!before.get(s.id) || s.running || s.state === 'archived' || s.parentId !== null || !s.title.startsWith(prefix)) continue;
+      const id = crypto.createHash('sha256').update(`${s.id}:${s.lastActivityAt}:${s.lastTurnReport ?? ''}`).digest('hex').slice(0, 32);
+      if (sent.has(id) || pending.has(id)) continue;
+      const report = s.lastTurnReport ? s.lastTurnReport.slice(0, REPORT_MAX) : s.lastTurnStopped ? '(turn stopped, no report)' : '(turn ended, no report)';
+      pending.set(id, { tries: 0, payload: { event_type: 'vela_desktop_message', kind: 'turn_end', session_id: s.id, from: s.title, text: report, ts: new Date().toISOString() } });
+    }
+    if (pending.size > 0) await flush(ceo);
+    if (sent.size > 5000) sent.clear();
+  }
+  return { tick };
+}
+
 /** Starts the server on 127.0.0.1 only. Returns the http.Server. */
-function startTap({ desktop, file = configPath(), log = (line) => console.log(`[vela-bridge] ${line}`) } = {}) {
+function startTap({ desktop, file = configPath(), log = (line) => console.log(`[vela-bridge] ${line}`), watchIntervalMs = 5000 } = {}) {
   let config = loadConfig(file);
   let loadedAt = Date.now();
   const getConfig = () => {
@@ -249,8 +388,19 @@ function startTap({ desktop, file = configPath(), log = (line) => console.log(`[
   };
   const server = http.createServer(createHandler({ desktop, getConfig, log }));
   server.on('error', (error) => log(`server error: ${error.message}`));
+  if (typeof desktop.turnStates === 'function') {
+    const watcher = createTurnWatcher({ desktop, getConfig, log });
+    let busy = false;
+    const timer = setInterval(() => {
+      if (busy) return;
+      busy = true;
+      watcher.tick().catch((error) => log(`turn watcher: ${error.message}`)).finally(() => (busy = false));
+    }, watchIntervalMs);
+    timer.unref();
+    server.on('close', () => clearInterval(timer));
+  }
   server.listen(config.port, '127.0.0.1', () => log(`listening on 127.0.0.1:${config.port}`));
   return server;
 }
 
-module.exports = { startTap, createHandler, loadConfig, runGate, postSigned, tokenMatches, ALLOWED_TOOLS, REFUSED_TOOLS };
+module.exports = { startTap, createHandler, createTurnWatcher, loadConfig, runGate, postSigned, tokenMatches, ALLOWED_TOOLS, REFUSED_TOOLS };

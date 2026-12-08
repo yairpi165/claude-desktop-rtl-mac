@@ -16,6 +16,7 @@ const crypto = require('node:crypto');
 const MANAGER_MARKER = 'exports.claudeCodeSessionManager=';
 const SESSION_SERVER = 'ccd_session';
 const MGMT_SERVER = 'ccd_session_mgmt';
+const SIDEBAR_SERVER = 'ccd_sidebar';
 
 function chunkFiles(buildDir) {
   return fs.readdirSync(buildDir).filter((name) => /^index\.chunk-.*\.js$/.test(name)).map((name) => path.join(buildDir, name));
@@ -57,6 +58,20 @@ function resultText(result) {
   return { text, isError: Boolean(result && result.isError) };
 }
 
+/** What the bridge shows of a session record. A display parent ("Nest under") wins over the spawn parent. */
+function view(s) {
+  return {
+    id: s.sessionId,
+    title: s.title || '',
+    state: s.isArchived ? 'archived' : s.isRunning ? 'running' : 'idle',
+    parentId: s.displayParentSessionId || (s.spawnedFrom && !s.lineageDetached && s.spawnedFrom.sessionId) || null,
+    lastActivityAt: toIso(s.lastActivityAt),
+    model: s.model || null,
+    effort: s.effort || null,
+    cwd: s.cwd || null,
+  };
+}
+
 function createDesktopAdapter({ buildDir, requireImpl = require } = {}) {
   let loaded;
   function load() {
@@ -64,6 +79,7 @@ function createDesktopAdapter({ buildDir, requireImpl = require } = {}) {
     let manager;
     let sessionServer;
     let mgmtServer;
+    let sidebarServer;
     for (const file of chunkFiles(buildDir)) {
       const source = fs.readFileSync(file, 'utf8');
       if (!manager && source.includes(MANAGER_MARKER)) manager = requireImpl(file).claudeCodeSessionManager;
@@ -71,11 +87,15 @@ function createDesktopAdapter({ buildDir, requireImpl = require } = {}) {
         const mod = requireImpl(file);
         sessionServer = sessionServer || findServer(mod, SESSION_SERVER, ['unreadRefusals', 'start_session']);
         mgmtServer = mgmtServer || findServer(mod, MGMT_SERVER, ['sessionInReachOf']);
+        // The sidebar factory is tiny (`return{serverName:…,tools:…,isEnabled:…,handleToolCall:…()}`);
+        // only tool-server factories have this shape, and serverName is checked after the call.
+        sidebarServer = sidebarServer || findServer(mod, SIDEBAR_SERVER, ['serverName:', 'handleToolCall:', 'sessionType==="ccd"']);
       }
     }
     const missing = [!manager && 'session manager', !sessionServer && SESSION_SERVER, !mgmtServer && MGMT_SERVER].filter(Boolean);
     if (missing.length > 0) throw new Error(`Claude Desktop internals not found: ${missing.join(', ')} (app version changed?)`);
-    loaded = { manager, servers: { [SESSION_SERVER]: sessionServer, [MGMT_SERVER]: mgmtServer } };
+    // The sidebar server is optional: without it only section moves are unavailable.
+    loaded = { manager, servers: { [SESSION_SERVER]: sessionServer, [MGMT_SERVER]: mgmtServer, ...(sidebarServer ? { [SIDEBAR_SERVER]: sidebarServer } : {}) } };
     return loaded;
   }
 
@@ -98,16 +118,21 @@ function createDesktopAdapter({ buildDir, requireImpl = require } = {}) {
     load,
     async listSessions() {
       const { manager } = load();
-      return [...manager.sessions.values()].map((s) => ({
-        id: s.sessionId,
-        title: s.title || '',
-        state: s.isArchived ? 'archived' : s.isRunning ? 'running' : 'idle',
-        parentId: (s.spawnedFrom && !s.lineageDetached && s.spawnedFrom.sessionId) || null,
-        lastActivityAt: toIso(s.lastActivityAt),
-        model: s.model || null,
-        effort: s.effort || null,
-        cwd: s.cwd || null,
-      }));
+      return [...manager.sessions.values()].map(view);
+    },
+    /** Raw turn fields the turn-end watcher needs, for every session. */
+    async turnStates() {
+      const { manager } = load();
+      return [...manager.sessions.values()].map((s) => ({ ...view(s), running: Boolean(s.isRunning), lastTurnReport: typeof s.lastTurnReport === 'string' ? s.lastTurnReport : null, lastTurnStopped: s.lastTurnStopped === true }));
+    },
+    /**
+     * Desktop's own "Nest under" (LocalSessions.setDisplayParent → manager.setDisplayParent): sets the
+     * display parent of any session, top-level ones included; undefined parent = un-nest. Desktop
+     * checks (b1): the session exists, a side session must be detached first, not under itself, the
+     * target exists. It does not check for cycles; the tap does.
+     */
+    async setDisplayParent(sessionId, parentId) {
+      load().manager.setDisplayParent(sessionId, parentId === null ? undefined : parentId);
     },
     async sessionExists(id) {
       return typeof id === 'string' && load().manager.sessions.has(id);
@@ -133,4 +158,4 @@ function createDesktopAdapter({ buildDir, requireImpl = require } = {}) {
   };
 }
 
-module.exports = { createDesktopAdapter, findServer, resultText, toIso };
+module.exports = { createDesktopAdapter, findServer, resultText, toIso, view };
