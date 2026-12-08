@@ -18,9 +18,10 @@
 //                                       Desktop's "Nest under" (display parent; null = un-nest), no cycles
 //   POST /v1/section  {session_ids, section_id}
 //                                       Desktop's "Move to section" (ccd_sidebar move_sessions; needs the app window)
-// Turn-end watcher: when a top-level session whose title starts with `ceo.watchTitlePrefix`
-// ("Vela OSS " by default) ends a turn, its last turn report goes to the CEO like /v1/ceo
-// (from = title), with a stable x-request-id per turn so a retry is not a second message.
+// Turn-end watcher: when a top-level session in the CEO's lineage (launcher registry: opened by
+// `ceo.callerId` or nested under one of its reports; never a CEO entry) ends a turn, its last turn
+// report goes to the CEO like /v1/ceo (from = title), with a stable x-request-id per turn so a retry
+// is not a second message. Without `ceo.callerId` or a readable registry nothing is relayed.
 //
 // Auth: `Authorization: Bearer <token>`; port and token live in
 // ~/Library/Application Support/Claude/vela-bridge.json (mode 0600, created on first start).
@@ -60,7 +61,38 @@ const GATED_BEFORE = new Set(['start_session', 'set_session_title', 'unarchive_s
 const GATED_AFTER = new Set(['start_session', 'archive_session', 'unarchive_session', 'detach_session']);
 const SESSION_ID = /local_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
 const REPORT_MAX = 1500;
-const DEFAULT_WATCH_PREFIX = 'Vela OSS ';
+/** The launcher registry (Vela OSS state folder); `ceo.registryFile` overrides it. */
+const DEFAULT_REGISTRY = path.join(require('node:os').homedir(), '.vela', 'registry.json');
+
+/**
+ * Session ids in the CEO's lineage: open launcher-registry entries whose parent chain reaches `callerId`
+ * (opened by the CEO, or nested under one of its reports). CEO entries are never in it, so neither the
+ * Hermes CEO nor a Desktop CEO session is relayed to itself.
+ */
+function ceoLineage(registry, callerId) {
+  const open = new Map();
+  for (const entry of (registry && Array.isArray(registry.sessions) ? registry.sessions : [])) {
+    if (entry && entry.state === 'open' && typeof entry.id === 'string') open.set(entry.id, entry);
+  }
+  const lineage = new Set();
+  for (const [id, entry] of open) {
+    if (entry.kind === 'ceo') continue;
+    const seen = new Set([id]);
+    for (let parent = entry.parentId; typeof parent === 'string' && parent !== ''; parent = (open.get(parent) || {}).parentId) {
+      if (parent === callerId) {
+        lineage.add(id);
+        break;
+      }
+      if (seen.has(parent) || !open.has(parent)) break;
+      seen.add(parent);
+    }
+  }
+  return lineage;
+}
+
+function readRegistryFile(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
 
 const { configPath } = require('./paths.js');
 
@@ -234,7 +266,10 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch }
     } catch (error) {
       throw new HttpError(409, error instanceof Error ? error.message : String(error));
     }
-    await gateAfter(sessionId, 'mcp__vela_bridge__reparent', { session_id: sessionId, to_session_id: toId }, 'done');
+    // Un-nesting to the top level makes the session a direct report of the CEO that drives the bridge.
+    const config = getConfig();
+    const caller = toId === null && config.ceo && typeof config.ceo.callerId === 'string' ? config.ceo.callerId : sessionId;
+    await gateAfter(caller, 'mcp__vela_bridge__reparent', { session_id: sessionId, to_session_id: toId }, 'done');
   }
 
   async function moveToSection(sessionIds, sectionId) {
@@ -375,14 +410,15 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch }
 
 /**
  * Watches turn ends. A session counts when it is not a side session of anyone (no live spawn lineage;
- * Desktop already reports side sessions to their parent), is not archived, and its title starts with
- * the prefix. A turn end = the session is idle and its last activity differs from the last one handled
+ * Desktop already reports side sessions to their parent), is not archived, is in the CEO's lineage
+ * (`ceoLineage`, registry read when a turn end is seen) and, when `ceo.watchTitlePrefix` is set, its
+ * title starts with it. A turn end = the session is idle and its last activity differs from the last one handled
  * (seeded when the session is first seen), so short turns between ticks and queued follow-ups are not
  * missed. The report is the session's last turn report (transcript). A failed post is retried on the
  * next ticks (3 tries) with the same request id. Nothing is read while no CEO channel is configured,
  * and a failing Desktop read backs off for a minute.
  */
-function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fetch }) {
+function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fetch, readRegistry = readRegistryFile }) {
   const handled = new Map(); // session id -> last activity handled
   const pending = new Map(); // request id -> {payload, tries}
   let skip = 0;
@@ -415,7 +451,23 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
       skip = 12;
       throw error;
     }
-    const prefix = typeof ceo.watchTitlePrefix === 'string' ? ceo.watchTitlePrefix : DEFAULT_WATCH_PREFIX;
+    const prefix = typeof ceo.watchTitlePrefix === 'string' ? ceo.watchTitlePrefix : '';
+    let lineage;
+    const inLineage = (id) => {
+      if (lineage === undefined) {
+        lineage = new Set();
+        if (typeof ceo.callerId !== 'string' || ceo.callerId === '') {
+          log('turn watcher: no ceo.callerId; turn ends are not relayed');
+        } else {
+          try {
+            lineage = ceoLineage(readRegistry(typeof ceo.registryFile === 'string' ? ceo.registryFile : DEFAULT_REGISTRY), ceo.callerId);
+          } catch (error) {
+            log(`turn watcher: launcher registry unreadable (${error.message}); turn ends are not relayed`);
+          }
+        }
+      }
+      return lineage.has(id);
+    };
     for (const s of states) {
       const activity = String(s.activity ?? s.lastActivityAt ?? '');
       if (!handled.has(s.id)) {
@@ -424,7 +476,7 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
       }
       if (s.running || handled.get(s.id) === activity) continue;
       handled.set(s.id, activity);
-      if (s.state === 'archived' || s.lineageParentId || !s.title.startsWith(prefix)) continue;
+      if (s.state === 'archived' || s.lineageParentId || !s.title.startsWith(prefix) || !inLineage(s.id)) continue;
       const report = (await desktop.turnReport(s.id).catch(() => null)) || (s.lastTurnStopped ? '(turn stopped, no report)' : '(turn ended, no report)');
       const text = report.slice(0, REPORT_MAX);
       const id = crypto.createHash('sha256').update(`${s.id}:${activity}`).digest('hex').slice(0, 32);
@@ -467,4 +519,4 @@ function startTap({ desktop, file = configPath(), log = (line) => console.log(`[
   return server;
 }
 
-module.exports = { startTap, createHandler, createTurnWatcher, loadConfig, runGate, postSigned, tokenMatches, ALLOWED_TOOLS, REFUSED_TOOLS };
+module.exports = { startTap, createHandler, createTurnWatcher, ceoLineage, loadConfig, runGate, postSigned, tokenMatches, ALLOWED_TOOLS, REFUSED_TOOLS };

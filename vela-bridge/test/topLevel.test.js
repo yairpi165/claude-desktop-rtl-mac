@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const { once } = require('node:events');
-const { startTap, createTurnWatcher } = require('../tap.js');
+const { startTap, createTurnWatcher, ceoLineage } = require('../tap.js');
 const { view } = require('../desktop.js');
 
 const STARTER = 'local_00000000-0000-4000-8000-000000000001';
@@ -128,7 +128,7 @@ test('section: Desktop\'s move_sessions as the first session; bad input and a cl
   closed.server.close();
 });
 
-test('turn watcher: a top-level "Vela OSS " session that ends a turn sends its transcript report once; side sessions and others are skipped; retries keep the id', async () => {
+test('turn watcher: a top-level session in the CEO lineage that ends a turn sends its transcript report once; side sessions and others are skipped; retries keep the id', async () => {
   const received = [];
   let fail = 1;
   const hook = http.createServer((request, response) => {
@@ -149,8 +149,9 @@ test('turn watcher: a top-level "Vela OSS " session that ends a turn sends its t
   const row = (id, title, lineageParentId, activity, running = false) => ({ id, title, state: running ? 'running' : 'idle', lineageParentId, running, activity, lastTurnStopped: false });
   let now = [row(LEAD, 'Vela OSS Core lead 1', null, 1), row(WORKER, 'Vela OSS Core dev 1', LEAD, 1), row(CHILD, 'Notes', null, 1)];
   const desktop = { turnStates: async () => now, turnReport: async (id) => (id === LEAD ? 'PR 48 open, CI green' : 'other') };
-  const config = { ceo: { url: `http://127.0.0.1:${hook.address().port}/p/vela-lab/webhooks/vela-ceo`, secret: 's' } };
-  const watcher = createTurnWatcher({ desktop, getConfig: () => config });
+  const config = { ceo: { url: `http://127.0.0.1:${hook.address().port}/p/vela-lab/webhooks/vela-ceo`, secret: 's', callerId: 'hermes:vela-lab' } };
+  const registry = { version: 1, sessions: [{ id: 'hermes:vela-lab', kind: 'ceo', parentId: '', state: 'open' }, { id: LEAD, kind: 'permanent', parentId: 'hermes:vela-lab', state: 'open' }, { id: WORKER, kind: 'worker', parentId: LEAD, state: 'open' }] };
+  const watcher = createTurnWatcher({ desktop, getConfig: () => config, readRegistry: () => registry });
   await watcher.tick(); // seeds
   now = [row(LEAD, 'Vela OSS Core lead 1', null, 2), row(WORKER, 'Vela OSS Core dev 1', LEAD, 2), row(CHILD, 'Notes', null, 2)];
   await watcher.tick(); // a short turn ended between ticks (idle -> idle, new activity); first post fails
@@ -167,6 +168,70 @@ test('turn watcher: a top-level "Vela OSS " session that ends a turn sends its t
   now = [row(LEAD, 'Vela OSS Core lead 1', null, 3)];
   await watcher.tick(); // idle now, activity 3 not handled yet: sent
   assert.equal(received.length, 2);
+  hook.close();
+});
+
+test('ceoLineage: open entries whose parent chain reaches the CEO caller; never a CEO entry, a closed link or a loop', () => {
+  const CEO = 'hermes:vela-lab';
+  const entry = (id, parentId, kind = 'worker', state = 'open') => ({ id, parentId, kind, state });
+  const registry = {
+    version: 1,
+    sessions: [
+      entry(CEO, '', 'ceo'),
+      entry('desk-ceo', '', 'ceo'),
+      entry('lead', CEO, 'permanent'),
+      entry('dev', 'lead'),
+      entry('nested-ceo', CEO, 'ceo'),
+      entry('other', 'desk-ceo'),
+      entry('orphan', ''),
+      entry('gone', CEO, 'worker', 'closed'),
+      entry('under-gone', 'gone'),
+      entry('loop-a', 'loop-b'),
+      entry('loop-b', 'loop-a'),
+    ],
+  };
+  assert.deepEqual([...ceoLineage(registry, CEO)].sort(), ['dev', 'lead']);
+  assert.deepEqual([...ceoLineage(registry, 'desk-ceo')], ['other']);
+  assert.deepEqual([...ceoLineage({}, CEO)], []);
+  assert.deepEqual([...ceoLineage(null, CEO)], []);
+});
+
+test('turn watcher: the CEO itself, sessions outside its lineage, and every session without callerId or registry are never relayed', async () => {
+  const received = [];
+  const hook = http.createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => (body += chunk));
+    request.on('end', () => {
+      received.push(JSON.parse(body));
+      response.end('{}');
+    });
+  });
+  hook.listen(0, '127.0.0.1');
+  await once(hook, 'listening');
+  const DESK_CEO = STARTER;
+  const row = (id, title, activity) => ({ id, title, state: 'idle', lineageParentId: null, running: false, activity, lastTurnStopped: false });
+  const rows = (activity) => [row(DESK_CEO, 'Vela OSS CEO 2', activity), row(LEAD, 'Vela OSS Builder Z 3', activity), row(CHILD, 'Vela OSS Core lead 1', activity)];
+  let now = rows(1);
+  const desktop = { turnStates: async () => now, turnReport: async (id) => `report of ${id}` };
+  const url = `http://127.0.0.1:${hook.address().port}/x`;
+  const registry = { version: 1, sessions: [{ id: DESK_CEO, kind: 'ceo', parentId: '', state: 'open' }, { id: 'hermes:vela-lab', kind: 'ceo', parentId: '', state: 'open' }, { id: LEAD, kind: 'worker', parentId: 'hermes:vela-lab', state: 'open' }, { id: CHILD, kind: 'permanent', parentId: DESK_CEO, state: 'open' }] };
+  const logs = [];
+  const run = async (config, readRegistry) => {
+    const watcher = createTurnWatcher({ desktop, getConfig: () => config, readRegistry, log: (line) => logs.push(line) });
+    now = rows(1);
+    await watcher.tick();
+    now = rows(2);
+    await watcher.tick();
+  };
+  await run({ ceo: { url, secret: 's', callerId: 'hermes:vela-lab' } }, () => registry);
+  assert.deepEqual(received.map((r) => r.from), ['Vela OSS Builder Z 3'], 'only the Hermes CEO lineage: not CEO 2, not CEO 2 reports');
+  await run({ ceo: { url, secret: 's' } }, () => registry);
+  await run({ ceo: { url, secret: 's', callerId: 'hermes:vela-lab' } }, () => { throw new Error('ENOENT'); });
+  assert.equal(received.length, 1);
+  assert.ok(logs.some((line) => /no ceo\.callerId/.test(line)));
+  assert.ok(logs.some((line) => /registry unreadable \(ENOENT\)/.test(line)));
+  await run({ ceo: { url, secret: 's', callerId: 'hermes:vela-lab', watchTitlePrefix: 'Vela OSS Core ' } }, () => registry);
+  assert.equal(received.length, 1, 'an explicit title prefix still narrows the lineage');
   hook.close();
 });
 
