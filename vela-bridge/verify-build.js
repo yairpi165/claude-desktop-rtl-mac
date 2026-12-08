@@ -20,7 +20,11 @@ const all = files.map(read).join('\n');
 for (const marker of ['start_session typed-turn guard disabled (local patch)', 'side-session wake cap raised (local patch)']) {
   if (!all.includes(marker)) missing.push(`session patch "${marker}" (run the session patches first)`);
 }
-for (const method of ['sendMessage(', 'spawnedFrom', 'lastActivityAt', 'isArchived', 'isRunning']) {
+// Optional features (the bridge refuses them clearly at runtime when missing): warn, never fail.
+for (const [what, probe] of [['Nest under (setDisplayParent)', 'setDisplayParent('], ['sidebar tools (ccd_sidebar)', '"ccd_sidebar"'], ['session patch 22 (LocalSessions start capture)', 'LocalSessions start captured for the Vela bridge (local patch)'], ['transcript id (cliSessionId)', 'cliSessionId']]) {
+  if (!all.includes(probe)) console.warn(`  [!] Vela bridge: ${what} not found in this build; that route will refuse`);
+}
+for (const method of ['sendMessage(', 'spawnedFrom', 'lastActivityAt', 'isArchived', 'isRunning', 'updateSession(']) {
   if (!read(managerChunks[0] || files[0]).includes(method)) missing.push(`session manager field/method ${method}`);
 }
 if (missing.length > 0) {

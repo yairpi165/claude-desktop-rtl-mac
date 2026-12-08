@@ -60,11 +60,14 @@ function resultText(result) {
 
 /** What the bridge shows of a session record. A display parent ("Nest under") wins over the spawn parent. */
 function view(s) {
+  const lineageParentId = (s.spawnedFrom && !s.lineageDetached && s.spawnedFrom.sessionId) || null;
   return {
     id: s.sessionId,
     title: s.title || '',
     state: s.isArchived ? 'archived' : s.isRunning ? 'running' : 'idle',
-    parentId: s.displayParentSessionId || (s.spawnedFrom && !s.lineageDetached && s.spawnedFrom.sessionId) || null,
+    parentId: s.displayParentSessionId || lineageParentId,
+    lineageParentId,
+    displayParentId: s.displayParentSessionId || null,
     lastActivityAt: toIso(s.lastActivityAt),
     model: s.model || null,
     effort: s.effort || null,
@@ -72,7 +75,36 @@ function view(s) {
   };
 }
 
-function createDesktopAdapter({ buildDir, requireImpl = require } = {}) {
+/** The text of the last assistant message in a Claude Code transcript (JSONL), or null. Reads the tail only. */
+function lastAssistantText(file, maxBytes = 512 * 1024) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    const size = fs.fstatSync(fd).size;
+    const length = Math.min(size, maxBytes);
+    const buffer = Buffer.alloc(length);
+    fs.readSync(fd, buffer, 0, length, size - length);
+    const lines = buffer.toString('utf8').split('\n');
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let entry;
+      try {
+        entry = JSON.parse(lines[i]);
+      } catch {
+        continue;
+      }
+      if (!entry || entry.type !== 'assistant' || !entry.message || !Array.isArray(entry.message.content)) continue;
+      const text = entry.message.content.filter((part) => part && part.type === 'text' && typeof part.text === 'string').map((part) => part.text).join('\n').trim();
+      if (text !== '') return text;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+function createDesktopAdapter({ buildDir, requireImpl = require, globalRef = globalThis, claudeDir = path.join(require('node:os').homedir(), '.claude') } = {}) {
   let loaded;
   function load() {
     if (loaded) return loaded;
@@ -120,10 +152,22 @@ function createDesktopAdapter({ buildDir, requireImpl = require } = {}) {
       const { manager } = load();
       return [...manager.sessions.values()].map(view);
     },
-    /** Raw turn fields the turn-end watcher needs, for every session. */
+    /** Raw turn fields the turn-end watcher needs, for every session (no transcript reads). */
     async turnStates() {
       const { manager } = load();
-      return [...manager.sessions.values()].map((s) => ({ ...view(s), running: Boolean(s.isRunning), lastTurnReport: typeof s.lastTurnReport === 'string' ? s.lastTurnReport : null, lastTurnStopped: s.lastTurnStopped === true }));
+      return [...manager.sessions.values()].map((s) => ({ ...view(s), running: Boolean(s.isRunning), activity: s.lastActivityAt ?? null, lastTurnStopped: s.lastTurnStopped === true }));
+    },
+    /**
+     * A session's last turn report. Desktop keeps `lastTurnReport` only for side sessions, so for others
+     * it is the last assistant text of the session's own transcript
+     * (`<claude dir>/projects/<cwd, non-alphanumerics as ->/<cliSessionId>.jsonl`, last 512 KB).
+     */
+    async turnReport(sessionId) {
+      const s = load().manager.sessions.get(sessionId);
+      if (!s) return null;
+      if (typeof s.lastTurnReport === 'string' && s.lastTurnReport.trim() !== '') return s.lastTurnReport;
+      if (typeof s.cliSessionId !== 'string' || typeof s.cwd !== 'string') return null;
+      return lastAssistantText(path.join(claudeDir, 'projects', s.cwd.replace(/[^A-Za-z0-9]/g, '-'), `${s.cliSessionId}.jsonl`));
     },
     /**
      * Desktop's own "Nest under" (LocalSessions.setDisplayParent → manager.setDisplayParent): sets the
@@ -131,6 +175,25 @@ function createDesktopAdapter({ buildDir, requireImpl = require } = {}) {
      * checks (b1): the session exists, a side session must be detached first, not under itself, the
      * target exists. It does not check for cycles; the tap does.
      */
+    /**
+     * Opens a top-level session the way the sidebar's "New session" does: the window's LocalSessions
+     * `start` that session patch 22 keeps in globalThis.__velaLocalStarts. Throws 503 when the build
+     * has no capture (patch missing) or no Claude window is open.
+     */
+    async startTopLevel({ cwd, message, model, effort }) {
+      const starts = globalRef.__velaLocalStarts;
+      if (!starts || typeof starts[Symbol.iterator] !== 'function') throw Object.assign(new Error('session patch 22 (LocalSessions start capture) is not in this build'), { status: 503, noCapture: true });
+      for (const entry of [...starts]) if (!entry.webContents || entry.webContents.isDestroyed()) starts.delete(entry);
+      const live = [...starts].at(-1);
+      if (!live) throw Object.assign(new Error('no open Claude window to start a session from'), { status: 503 });
+      const sessionId = `local_${crypto.randomUUID()}`;
+      const result = await live.start({ sessionId, cwd, message, typedText: message, firstMessageTypedHere: false, firstMessageTextNotTyped: true, useWorktree: false, ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
+      return (result && typeof result.sessionId === 'string' && result.sessionId) || sessionId;
+    },
+    /** The title set_session_title would set, without its tool path (the launcher already chose it). */
+    async setTitle(sessionId, title) {
+      await load().manager.updateSession(sessionId, { title, titleSource: 'tool' });
+    },
     async setDisplayParent(sessionId, parentId) {
       load().manager.setDisplayParent(sessionId, parentId === null ? undefined : parentId);
     },
@@ -158,4 +221,4 @@ function createDesktopAdapter({ buildDir, requireImpl = require } = {}) {
   };
 }
 
-module.exports = { createDesktopAdapter, findServer, resultText, toIso, view };
+module.exports = { createDesktopAdapter, findServer, resultText, toIso, view, lastAssistantText };

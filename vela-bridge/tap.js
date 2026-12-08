@@ -8,10 +8,12 @@
 //                                       start_session from `as` makes a real child of `as`
 //   POST /v1/wake  {session_id, text}   send a message into a session (wakes it when idle)
 //   POST /v1/ceo   {from, text}         forward a message to the CEO's Vela conversation (Hermes webhook)
-//   POST /v1/start {title, prompt, section_id?, via?, cwd?, model?, effort?}
-//                                       open a TOP-LEVEL session (the CEO's direct report): start_session as
-//                                       `via` (config `starter` when omitted, through the launcher gate),
-//                                       detach_session to the top level, move_sessions into section_id
+//   POST /v1/start {title, prompt, section_id?, cwd?, model?, effort?, via?}
+//                                       open a TOP-LEVEL session (the CEO's direct report) the way the
+//                                       sidebar does (session patch 22), gated by the launcher as caller
+//                                       `ceo.callerId`, titled, then filed into section_id. Fallback when the
+//                                       build has no capture: start_session as `via` / config `starter`,
+//                                       detach_session to the top level, move_sessions
 //   POST /v1/reparent {session_id, to_session_id|null}
 //                                       Desktop's "Nest under" (display parent; null = un-nest), no cycles
 //   POST /v1/section  {session_ids, section_id}
@@ -140,9 +142,10 @@ async function postSigned(url, secret, payload, fetchImpl = fetch, requestId = c
 }
 
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, extra = {}) {
     super(message);
     this.status = status;
+    this.extra = extra;
   }
 }
 
@@ -215,9 +218,13 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch }
 
   async function reparent(sessionId, toId) {
     if (typeof sessionId !== 'string' || !(await desktop.sessionExists(sessionId))) throw new HttpError(404, `session "${sessionId}" not found`);
+    const sessions = await desktop.listSessions();
+    const self = sessions.find((s) => s.id === sessionId) || {};
+    if (toId === null && !self.displayParentId && self.lineageParentId) throw new HttpError(409, `${sessionId} is a side session of ${self.lineageParentId}, not nested by "Nest under"; its parent detaches it (detach_session)`);
     if (toId !== null) {
       if (typeof toId !== 'string' || !(await desktop.sessionExists(toId))) throw new HttpError(404, `session "${toId}" (to_session_id) not found`);
-      const parents = new Map((await desktop.listSessions()).map((s) => [s.id, s.parentId]));
+      if ((sessions.find((s) => s.id === toId) || {}).state === 'archived') throw new HttpError(409, `session ${toId} is archived; nest under an open session`);
+      const parents = new Map(sessions.map((s) => [s.id, s.parentId]));
       for (let at = toId, hops = 0; at; at = parents.get(at), hops++) {
         if (at === sessionId || hops > 1000) throw new HttpError(409, `moving ${sessionId} under ${toId} would make a loop`);
       }
@@ -237,34 +244,74 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch }
       return await runTool(sessionIds[0], 'move_sessions', { session_ids: sessionIds, section_id: sectionId });
     } catch (error) {
       if (error instanceof HttpError) throw error;
-      throw new HttpError(409, `${error instanceof Error ? error.message : String(error)} (moving to a section needs the Claude window open)`);
+      throw new HttpError(409, `Desktop did not move it: ${error instanceof Error ? error.message : String(error)} (section moves also need the Claude window open)`);
     }
+  }
+
+  async function fileInto(sessionId, sectionId, warnings) {
+    if (typeof sectionId !== 'string' || sectionId === '') return;
+    try {
+      await moveToSection([sessionId], sectionId);
+    } catch (error) {
+      warnings.push(`not filed into section ${sectionId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /** The direct path: launcher gate as the CEO caller, the sidebar's own start, the launcher's title. */
+  async function startDirect(body, callerId) {
+    const config = getConfig();
+    const gate = Array.isArray(config.gate) && config.gate.length > 0 ? config.gate : null;
+    let input = { title: body.title, prompt: body.prompt, initiation: 'user_asked', ...(typeof body.cwd === 'string' ? { cwd: body.cwd } : {}) };
+    const hook = (event, extra) => runGate(gate, { hook_event_name: event, tool_name: 'mcp__ccd_session__start_session', tool_input: input, vela_caller_id: callerId, ...extra });
+    if (gate) {
+      const verdict = await hook('PreToolUse', {});
+      const out = (verdict && verdict.hookSpecificOutput) || {};
+      if (out.permissionDecision === 'deny') throw new HttpError(403, out.permissionDecisionReason || 'refused by the launcher');
+      if (out.updatedInput && typeof out.updatedInput === 'object') input = { ...input, ...out.updatedInput };
+    }
+    let sessionId;
+    try {
+      sessionId = await desktop.startTopLevel({ cwd: typeof body.cwd === 'string' ? body.cwd : '~', message: input.prompt, model: body.model, effort: body.effort });
+      await desktop.setTitle(sessionId, input.title);
+    } catch (error) {
+      if (gate) await hook('PostToolUseFailure', { error: error instanceof Error ? error.message : String(error) }).catch((e) => log(`gate PostToolUseFailure failed: ${e.message}`));
+      throw error;
+    }
+    if (gate) hook('PostToolUse', { tool_response: `Started session ${sessionId} ("${input.title}").` }).catch((e) => log(`gate PostToolUse failed: ${e.message}`));
+    const warnings = [];
+    await fileInto(sessionId, body.section_id, warnings);
+    return { session_id: sessionId, title: input.title, path: 'direct', warnings };
   }
 
   async function startTopLevel(body) {
     const config = getConfig();
-    const via = typeof body.via === 'string' ? body.via : config.starter;
-    if (typeof via !== 'string') throw new HttpError(400, 'no starter session: pass "via" or set "starter" (a session id) in vela-bridge.json');
     if (typeof body.title !== 'string' || typeof body.prompt !== 'string' || body.title.trim() === '' || body.prompt.trim() === '') throw new HttpError(400, 'title and prompt are required');
+    const callerId = config.ceo && typeof config.ceo.callerId === 'string' ? config.ceo.callerId : null;
+    if (typeof desktop.startTopLevel === 'function' && callerId && typeof body.via !== 'string') {
+      try {
+        return await startDirect(body, callerId);
+      } catch (error) {
+        if (!(error && error.noCapture) || typeof config.starter !== 'string') throw error;
+        log(`direct start unavailable (${error.message}); falling back to the starter session`);
+      }
+    }
+    const via = typeof body.via === 'string' ? body.via : config.starter;
+    if (typeof via !== 'string') throw new HttpError(400, 'cannot open a top-level session: set ceo.callerId (the CEO\'s launcher id, direct path) or "starter" (a session id), or pass "via"');
     const args = { initiation: 'user_asked', context: 'fresh', title: body.title, prompt: body.prompt, background: typeof body.background === 'string' ? body.background : `Opened through the Vela bridge for the Vela CEO. ${body.title} works by its role charter and reports at the end of every turn.` };
     for (const key of ['cwd', 'model', 'effort']) if (typeof body[key] === 'string') args[key] = body[key];
     const text = await runTool(via, 'start_session', args);
-    const child = (text.match(SESSION_ID) || []).find((id) => id !== via);
+    // Desktop answers `Started session "<title>" (session_id: local_…)`; a title may itself hold an id.
+    const named = /session_id:\s*(local_[0-9a-f-]{36})/.exec(text);
+    const child = named ? named[1] : (text.match(SESSION_ID) || []).find((id) => id !== via);
     if (!child) throw new HttpError(502, `started, but no session id in Desktop's answer: ${text.slice(0, 300)}`);
     try {
       await runTool(via, 'detach_session', { session_id: child });
     } catch (error) {
-      throw new HttpError(409, `started ${child} under ${via}, but moving it to the top level failed: ${error instanceof Error ? error.message : String(error)}`);
+      throw new HttpError(409, `started ${child} under ${via}, but moving it to the top level failed: ${error instanceof Error ? error.message : String(error)}`, { session_id: child, nested_under: via });
     }
     const warnings = [];
-    if (typeof body.section_id === 'string' && body.section_id !== '') {
-      try {
-        await moveToSection([child], body.section_id);
-      } catch (error) {
-        warnings.push(`not filed into section ${body.section_id}: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-    return { session_id: child, warnings };
+    await fileInto(child, body.section_id, warnings);
+    return { session_id: child, path: 'starter', warnings };
   }
 
   return async function handle(request, response) {
@@ -299,7 +346,8 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch }
         return send(200, { ok: true, ...result });
       }
       if (url.pathname === '/v1/reparent') {
-        await reparent(body.session_id, body.to_session_id === undefined ? null : body.to_session_id);
+        if (!('to_session_id' in body)) throw new HttpError(400, 'to_session_id is required (a session id, or null to un-nest)');
+        await reparent(body.session_id, body.to_session_id);
         log(`reparent ${body.session_id} -> ${body.to_session_id ?? 'top'}`);
         return send(200, { ok: true });
       }
@@ -320,26 +368,29 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch }
     } catch (error) {
       const status = error instanceof HttpError ? error.status : Number.isInteger(error && error.status) ? error.status : 500;
       if (status === 500) log(`error: ${error && error.stack ? error.stack : error}`);
-      send(status, { ok: false, error: error instanceof Error ? error.message : String(error) });
+      send(status, { ok: false, error: error instanceof Error ? error.message : String(error), ...(error instanceof HttpError ? error.extra : {}) });
     }
   };
 }
 
 /**
- * Watches turn ends: a session that was running and is now idle, top-level, not archived, whose
- * title starts with the prefix, gets its last turn report sent to the CEO channel. The first tick only
- * records states. A failed post is retried on the next ticks (3 tries) with the same request id.
+ * Watches turn ends. A session counts when it is not a side session of anyone (no live spawn lineage;
+ * Desktop already reports side sessions to their parent), is not archived, and its title starts with
+ * the prefix. A turn end = the session is idle and its last activity differs from the last one handled
+ * (seeded when the session is first seen), so short turns between ticks and queued follow-ups are not
+ * missed. The report is the session's last turn report (transcript). A failed post is retried on the
+ * next ticks (3 tries) with the same request id. Nothing is read while no CEO channel is configured,
+ * and a failing Desktop read backs off for a minute.
  */
 function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fetch }) {
-  let previous = null;
+  const handled = new Map(); // session id -> last activity handled
   const pending = new Map(); // request id -> {payload, tries}
-  const sent = new Set();
+  let skip = 0;
   async function flush(ceo) {
     for (const [id, item] of pending) {
       try {
         await postSigned(ceo.url, ceo.secret, item.payload, fetchImpl, id);
         pending.delete(id);
-        sent.add(id);
         log(`turn end of ${item.payload.session_id} sent to the CEO`);
       } catch (error) {
         item.tries += 1;
@@ -351,22 +402,35 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
     }
   }
   async function tick() {
-    const config = getConfig();
-    const ceo = config.ceo || {};
-    const states = await desktop.turnStates();
-    const before = previous;
-    previous = new Map(states.map((s) => [s.id, s.running]));
-    if (before === null || ceo.watch === false || typeof ceo.url !== 'string' || typeof ceo.secret !== 'string') return;
+    const ceo = getConfig().ceo || {};
+    if (ceo.watch === false || typeof ceo.url !== 'string' || typeof ceo.secret !== 'string') return;
+    if (skip > 0) {
+      skip -= 1;
+      return;
+    }
+    let states;
+    try {
+      states = await desktop.turnStates();
+    } catch (error) {
+      skip = 12;
+      throw error;
+    }
     const prefix = typeof ceo.watchTitlePrefix === 'string' ? ceo.watchTitlePrefix : DEFAULT_WATCH_PREFIX;
     for (const s of states) {
-      if (!before.get(s.id) || s.running || s.state === 'archived' || s.parentId !== null || !s.title.startsWith(prefix)) continue;
-      const id = crypto.createHash('sha256').update(`${s.id}:${s.lastActivityAt}:${s.lastTurnReport ?? ''}`).digest('hex').slice(0, 32);
-      if (sent.has(id) || pending.has(id)) continue;
-      const report = s.lastTurnReport ? s.lastTurnReport.slice(0, REPORT_MAX) : s.lastTurnStopped ? '(turn stopped, no report)' : '(turn ended, no report)';
-      pending.set(id, { tries: 0, payload: { event_type: 'vela_desktop_message', kind: 'turn_end', session_id: s.id, from: s.title, text: report, ts: new Date().toISOString() } });
+      const activity = String(s.activity ?? s.lastActivityAt ?? '');
+      if (!handled.has(s.id)) {
+        handled.set(s.id, activity);
+        continue;
+      }
+      if (s.running || handled.get(s.id) === activity) continue;
+      handled.set(s.id, activity);
+      if (s.state === 'archived' || s.lineageParentId || !s.title.startsWith(prefix)) continue;
+      const report = (await desktop.turnReport(s.id).catch(() => null)) || (s.lastTurnStopped ? '(turn stopped, no report)' : '(turn ended, no report)');
+      const text = report.slice(0, REPORT_MAX);
+      const id = crypto.createHash('sha256').update(`${s.id}:${activity}`).digest('hex').slice(0, 32);
+      if (!pending.has(id)) pending.set(id, { tries: 0, payload: { event_type: 'vela_desktop_message', kind: 'turn_end', session_id: s.id, from: s.title, text, ts: new Date().toISOString() } });
     }
     if (pending.size > 0) await flush(ceo);
-    if (sent.size > 5000) sent.clear();
   }
   return { tick };
 }

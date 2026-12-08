@@ -61,6 +61,10 @@
 #      workers kept reporting to the old session. detach_session gains `to_session_id`: the parent moves its
 #      child under that session (checked: exists, not archived, not itself, not under the child), so its
 #      turn ends and reports reach the new manager. Implemented as a new reparentSessionTo() manager method.
+#  22. LocalSessions start capture (Vela bridge): the per-window LocalSessions handler object keeps the
+#      `start` the sidebar's "New session" uses (prewarm, scratch scope, folder remotes, org checks). The
+#      patch adds {webContents, start} for each window to globalThis.__velaLocalStarts, so the Vela bridge
+#      opens a TOP-LEVEL session the way the UI does, without faking an IPC event past the sender check.
 #  SIDE_CAP is 1000 (was 50): caps reset only when the user writes, and with patch 7 a manager with a
 #  few workers passes 50 wakes in a night; 1000 stays as a backstop against a runaway loop.
 #
@@ -98,6 +102,7 @@ REPARENT_TOOL_MARKER="detach_session moves under to_session_id (local patch)"
 REPARENT_CALL_MARKER="detach_session passes to_session_id (local patch)"
 REPARENT_SCHEMA_MARKER="detach_session to_session_id parameter (local patch)"
 REPARENT_DESC_MARKER="detach_session description mentions to_session_id (local patch)"
+LOCALSTART_MARKER="LocalSessions start captured for the Vela bridge (local patch)"
 AUTO_ALLOW_TOOLS="archive_session|unarchive_session|stop_session|set_session_model|set_session_effort|set_session_fast_mode|set_session_output_style|mark_completed|move_sessions|set_pinned|set_unread|request_keep_awake|set_monitor|set_remote_control"
 
 SP_APPLIED_OPTIONAL=()
@@ -210,6 +215,11 @@ apply_session_patches() {
         's#(session_id:\{type:"string",description:\x27The sessionId of a session this session started, or the literal string "self" when this session is itself a side session\.\x27\})(\},required:\["session_id"\]\})#$1,to_session_id:{type:"string",description:"Optional, not with self: instead of moving it to top level, move the session under this session id (for example the successor you handed over to). Its turn ends and reports then go to that session, and it is archived along with that one ($ENV{MARKER})."}$2#'
     _sp_optional "$build_dir" 'Use it before archiving this session when a session you started should live on.' "$REPARENT_DESC_MARKER" \
         's#Use it before archiving this session when a session you started should live on\.#Use it before archiving this session when a session you started should live on. With to_session_id it moves under that session instead (for example your successor after a handoff), which then gets its reports and wakes ($ENV{MARKER}).#'
+
+    # 22. Capture each window's LocalSessions start for the Vela bridge (top-level sessions as the UI opens them).
+    echo ""; echo "► Letting the Vela bridge open top-level sessions the way the sidebar does (LocalSessions start)..."
+    _sp_optional "$build_dir" 'LocalSessions.start:' "$LOCALSTART_MARKER" \
+        's#(\w+\.\w+\((\w+)\.webContents,\w+\?"run_now":"window"\).{0,6000}?)(return (\w+)\((\w+),\{start:(\w+)=>(\w+)\(\6\.sessionId,(\w+)\(\5\.getAccountIds\(\)\),(\w+)\.start\(\6\)\))#$1(globalThis.__velaLocalStarts||=new Set).add({webContents:$2.webContents,start:(__x)=>$7(__x.sessionId,$8($5.getAccountIds()),$9.start(__x))});/*$ENV{MARKER}*/$3#s'
 }
 
 # _sp_optional <build dir> <fixed-string probe> <marker> <perl substitution> [maybe]
