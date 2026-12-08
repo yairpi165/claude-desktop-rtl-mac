@@ -217,20 +217,53 @@ function readBody(request) {
  *   callTool(server, tool, args, asSessionId) → result text (throws on refusal)
  *   wake(sessionId, text) → void
  */
+/** The dispatcher's own secret, next to the bridge config: `vela-bridge-dispatcher.token` (0600). */
+function dispatcherSecretPath(configFile) {
+  return path.join(path.dirname(configFile), 'vela-bridge-dispatcher.token');
+}
+
+/** Creates the dispatcher secret (random, 0600) when it is missing; never overwrites one. */
+function ensureDispatcherSecret(configFile) {
+  const file = dispatcherSecretPath(configFile);
+  try {
+    fs.writeFileSync(file, `${crypto.randomBytes(32).toString('hex')}\n`, { mode: 0o600, flag: 'wx' });
+  } catch (error) {
+    if (!error || error.code !== 'EEXIST') throw error;
+  }
+  return file;
+}
+
+/** The secret, or null when the file is missing, empty or not 0600 (then nobody is exempt). */
+function readDispatcherSecret(file) {
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || (stat.mode & 0o077) !== 0) return null;
+    const value = fs.readFileSync(file, 'utf8').trim();
+    return value === '' ? null : value;
+  } catch {
+    return null;
+  }
+}
+
 // Read-only session tools any caller may run as any session.
 const READ_ONLY_TOOLS = new Set(['get_usage', 'list_sessions', 'get_session', 'list_sections']);
 
 /**
- * Caller scope: a request that does not say `x-vela-caller: dispatcher` acts for the CEO (`ceo.callerId`),
+ * Caller scope: a request that does not prove it is the dispatcher (`x-vela-caller: dispatcher` AND
+ * `x-vela-dispatcher-secret` equal, in constant time, to the 0600 dispatcher secret file) acts for the CEO (`ceo.callerId`),
  * so the sessions it acts as or on (`/v1/tool` as + args.session_id, `/v1/wake`, `/v1/start` via,
  * `/v1/reparent`, `/v1/section`) must be in the CEO's registry lineage. The company CEO's lineage is its
  * whole registered tree; the Lab CEO's is its probes. Without `ceo.callerId` nothing is scoped (no CEO
- * uses the bridge). A guardrail against an agent acting outside its tree, not a security boundary: every
- * caller shares the bearer token.
+ * uses the bridge). The header alone exempts nothing. Residual risk: any process of the same user can read
+ * the secret file (accepted, step-6 security row).
  */
-function scopeCheck(config, headers, readRegistry) {
+function isDispatcher(headers, secret) {
+  return headers['x-vela-caller'] === 'dispatcher' && typeof secret === 'string' && secret !== '' && tokenMatches(headers['x-vela-dispatcher-secret'], secret);
+}
+
+function scopeCheck(config, headers, readRegistry, dispatcherSecret) {
   const ceo = config.ceo || {};
-  if (headers['x-vela-caller'] === 'dispatcher' || typeof ceo.callerId !== 'string' || ceo.callerId === '') return () => {};
+  if (isDispatcher(headers, dispatcherSecret()) || typeof ceo.callerId !== 'string' || ceo.callerId === '') return () => {};
   let lineage;
   return (id, what) => {
     if (id === undefined || id === null) return;
@@ -245,7 +278,7 @@ function scopeCheck(config, headers, readRegistry) {
   };
 }
 
-function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, outbox = null, readRegistry = readRegistryFile }) {
+function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, outbox = null, readRegistry = readRegistryFile, dispatcherSecret = () => null }) {
   async function runTool(as, tool, args) {
     if (REFUSED_TOOLS.has(tool)) throw new HttpError(403, `${tool} is not available through the bridge; deleting or clearing a session stays with the person at the keyboard`);
     const server = ALLOWED_TOOLS[tool];
@@ -395,7 +428,7 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
       }
       if (request.method !== 'POST') throw new HttpError(404, 'not found');
       const body = await readBody(request);
-      const inScope = scopeCheck(config, request.headers, readRegistry);
+      const inScope = scopeCheck(config, request.headers, readRegistry, dispatcherSecret);
       if (url.pathname === '/v1/tool' && !READ_ONLY_TOOLS.has(body.tool)) {
         inScope(body.as, `${body.tool} as`);
         if (body.args && typeof body.args === 'object') inScope(body.args.session_id, `${body.tool} on`);
@@ -587,7 +620,14 @@ function startTap({ desktop, file = configPath(), log = (line) => console.log(`[
   } catch (error) {
     log(`inbound outbox not started: ${error.message}`);
   }
-  const server = http.createServer(createHandler({ desktop, getConfig, log, fetchImpl, outbox }));
+  let secretFile = null;
+  try {
+    secretFile = ensureDispatcherSecret(file);
+  } catch (error) {
+    log(`dispatcher secret not created: ${error.message}; dispatcher calls are scoped like the CEO's`);
+  }
+  const dispatcherSecret = () => (secretFile ? readDispatcherSecret(secretFile) : null);
+  const server = http.createServer(createHandler({ desktop, getConfig, log, fetchImpl, outbox, dispatcherSecret }));
   server.on('error', (error) => log(`server error: ${error.message}`));
   if (typeof desktop.turnStates === 'function') {
     const watcher = createTurnWatcher({ desktop, getConfig, log, fetchImpl, outbox });
@@ -604,4 +644,4 @@ function startTap({ desktop, file = configPath(), log = (line) => console.log(`[
   return server;
 }
 
-module.exports = { startTap, createHandler, createTurnWatcher, ceoLineage, loadConfig, runGate, postSigned, tokenMatches, ALLOWED_TOOLS, REFUSED_TOOLS };
+module.exports = { startTap, createHandler, dispatcherSecretPath, createTurnWatcher, ceoLineage, loadConfig, runGate, postSigned, tokenMatches, ALLOWED_TOOLS, REFUSED_TOOLS };

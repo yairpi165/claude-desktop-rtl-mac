@@ -7,7 +7,7 @@ const path = require('node:path');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const { once } = require('node:events');
-const { startTap } = require('../tap.js');
+const { startTap, dispatcherSecretPath } = require('../tap.js');
 
 const MANAGER = 'local_00000000-0000-4000-8000-000000000001';
 const CHILD = 'local_00000000-0000-4000-8000-000000000009';
@@ -128,7 +128,7 @@ test('wakes a session and forwards a signed message to the CEO webhook', async (
   hook.close();
 });
 
-test('caller scope: with ceo.callerId, tool-as / wake / start via / reparent / section act only inside the CEO lineage; the dispatcher and read-only tools are not scoped', async () => {
+test('caller scope: with ceo.callerId, tool-as / wake / start via / reparent / section act only inside the CEO lineage; only the dispatcher with its 0600 secret and read-only tools are not scoped', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vela-reg-'));
   const registryFile = path.join(dir, 'registry.json');
   fs.writeFileSync(registryFile, JSON.stringify({ version: 1, sessions: [
@@ -136,12 +136,21 @@ test('caller scope: with ceo.callerId, tool-as / wake / start via / reparent / s
     { id: CHILD, kind: 'worker', parentId: 'hermes:vela-lab', state: 'open' },
     { id: MANAGER, kind: 'ceo', parentId: '', state: 'open' },
   ] }));
-  const { desktop, server, call } = await setup({ ceo: { callerId: 'hermes:vela-lab', registryFile } });
+  const { file, desktop, server, call } = await setup({ ceo: { callerId: 'hermes:vela-lab', registryFile } });
   assert.equal((await call('POST', '/v1/wake', { session_id: CHILD, text: 'in lineage' })).status, 200);
   const outside = await call('POST', '/v1/wake', { session_id: MANAGER, text: 'outside' });
   assert.equal(outside.status, 403);
   assert.match(outside.body.error, /not in the lineage of hermes:vela-lab/);
-  assert.equal((await call('POST', '/v1/wake', { session_id: MANAGER, text: 'dispatcher' }, undefined, { 'x-vela-caller': 'dispatcher' })).status, 200);
+  assert.equal((await call('POST', '/v1/wake', { session_id: MANAGER, text: 'header only' }, undefined, { 'x-vela-caller': 'dispatcher' })).status, 403);
+  assert.equal((await call('POST', '/v1/wake', { session_id: MANAGER, text: 'wrong secret' }, undefined, { 'x-vela-caller': 'dispatcher', 'x-vela-dispatcher-secret': 'nope' })).status, 403);
+  const secretFile = dispatcherSecretPath(file);
+  assert.equal(fs.statSync(secretFile).mode & 0o777, 0o600);
+  const secret = fs.readFileSync(secretFile, 'utf8').trim();
+  assert.match(secret, /^[0-9a-f]{64}$/);
+  assert.equal((await call('POST', '/v1/wake', { session_id: MANAGER, text: 'dispatcher' }, undefined, { 'x-vela-caller': 'dispatcher', 'x-vela-dispatcher-secret': secret })).status, 200);
+  fs.chmodSync(secretFile, 0o644);
+  assert.equal((await call('POST', '/v1/wake', { session_id: MANAGER, text: 'loose file' }, undefined, { 'x-vela-caller': 'dispatcher', 'x-vela-dispatcher-secret': secret })).status, 403);
+  fs.chmodSync(secretFile, 0o600);
   assert.equal((await call('POST', '/v1/tool', { as: MANAGER, tool: 'start_session', args: { title: 'Vela OSS Builder A 9', prompt: 'x' } })).status, 403);
   assert.equal((await call('POST', '/v1/tool', { as: CHILD, tool: 'archive_session', args: { session_id: CHILD } })).status, 200);
   assert.equal((await call('POST', '/v1/tool', { as: CHILD, tool: 'archive_session', args: { session_id: MANAGER } })).status, 403);
