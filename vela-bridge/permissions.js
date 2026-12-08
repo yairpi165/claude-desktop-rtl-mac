@@ -7,7 +7,7 @@
 //     key (`approvalKey.json` in the vela-oss gate worktree, fingerprint recomputed), AND
 //   - the signed payload names this session and prompt and carries the SHA-256 of the LIVE prompt
 //     (session, prompt id, tool, exact input), so a signature never answers another prompt or a changed one.
-// "allow" answers once (never Desktop's "always"); a standing rule goes through a policy pull request.
+// "allow" answers once (never Desktop's "always"); a standing rule goes through a signed policy pull request.
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -16,7 +16,6 @@ const crypto = require('node:crypto');
 
 const MESSAGE_VERSION = 'vela-owner-approval/v1';
 const PROMPT_PAYLOAD = 'vela-permission-prompt/v1';
-const ALWAYS_PAYLOAD = 'vela-permission-always/v1';
 const CLOCK_SLACK_MS = 120000;
 /** Longest card window the tap accepts (the relay asks for 15 minutes). */
 const MAX_WINDOW_MS = 3600000;
@@ -107,13 +106,12 @@ function refusal({ approval, decision, prompt, pin, now, used }) {
   if (signed.keyFingerprint !== pin.fingerprint) return 'signed by a key that is not the pinned one';
   if (typeof signed.signature !== 'string') return 'no signature';
   const lines = payload.split('\n');
-  if (lines[0] !== PROMPT_PAYLOAD && lines[0] !== ALWAYS_PAYLOAD) return 'not a permission-prompt payload';
+  if (lines[0] !== PROMPT_PAYLOAD) return 'not a permission-prompt payload';
   if (lines[1] !== `session:${prompt.sessionId}` || lines[2] !== `request:${prompt.requestId}`) return 'payload names another prompt';
   if (lines[3] !== `tool:${prompt.toolName}`) return 'payload names another tool';
   if (lines[4] !== `prompt-sha256:${promptDigest(prompt)}`) return 'prompt changed since it was signed';
   const want = decision === 'allow' ? 'approve' : 'deny';
   if (signed.decision !== want) return `signed decision is ${String(signed.decision)}, not ${want}`;
-  if (decision === 'deny' && lines[0] !== PROMPT_PAYLOAD) return 'an always-allow card cannot deny a prompt';
   const message = canonicalMessage({
     requestId,
     keyFingerprint: pin.fingerprint,
@@ -129,4 +127,4 @@ function refusal({ approval, decision, prompt, pin, now, used }) {
   return null;
 }
 
-module.exports = { canonicalJson, promptDigest, canonicalMessage, verifySignature, readPin, defaultPinFile, refusal, sha256Hex, PROMPT_PAYLOAD, ALWAYS_PAYLOAD, MAX_WINDOW_MS };
+module.exports = { canonicalJson, promptDigest, canonicalMessage, verifySignature, readPin, defaultPinFile, refusal, sha256Hex, PROMPT_PAYLOAD, MAX_WINDOW_MS };

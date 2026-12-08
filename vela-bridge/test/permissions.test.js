@@ -96,15 +96,11 @@ test('an allow without a valid signature is refused even with the dispatcher sec
   });
 });
 
-test('deny needs a signed deny on a prompt card; an always card allows once', async () => {
+test('deny needs a signed deny; a non-prompt payload is refused', async () => {
   await withTap(async ({ call, answered }) => {
-    assert.equal((await call('POST', '/v1/permissions/respond', respond(signed({ decision: 'deny', version: P.ALWAYS_PAYLOAD }), 'deny'))).status, 403);
+    assert.equal((await call('POST', '/v1/permissions/respond', respond(signed({ decision: 'deny', version: 'vela-permission-always/v1' }), 'deny'))).status, 403);
     assert.equal((await call('POST', '/v1/permissions/respond', respond(signed({ decision: 'deny' }), 'deny'))).status, 200);
     assert.deepEqual(answered, [{ requestId: 'perm-1', decision: 'deny' }]);
-  });
-  await withTap(async ({ call, answered }) => {
-    assert.equal((await call('POST', '/v1/permissions/respond', respond(signed({ version: P.ALWAYS_PAYLOAD })))).status, 200);
-    assert.deepEqual(answered, [{ requestId: 'perm-1', decision: 'allow' }]);
   });
 });
 
