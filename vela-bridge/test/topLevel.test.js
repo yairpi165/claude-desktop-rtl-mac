@@ -199,6 +199,27 @@ test('turn watcher: a new session whose first turn ends between two ticks is rep
   hook.close();
 });
 
+test('turn watcher: the first successful read seeds every session, also when the CEO channel was switched on after the watcher started', async () => {
+  const sent = [];
+  const row = (id, title, activity) => ({ id, title, state: 'idle', lineageParentId: null, running: false, activity, lastTurnStopped: false });
+  let clock = 1000;
+  const now = [row(WORKER, 'Vela OSS Probe 1', 5000)];
+  const desktop = { turnStates: async () => now, turnReport: async () => 'old turn' };
+  let config = { ceo: { callerId: 'hermes:vela-lab', watch: false } };
+  const registry = { version: 1, sessions: [{ id: 'hermes:vela-lab', kind: 'ceo', parentId: '', state: 'open' }, { id: WORKER, kind: 'worker', parentId: 'hermes:vela-lab', state: 'open' }] };
+  const fetchImpl = async (_url, init) => {
+    sent.push(JSON.parse(init.body));
+    return new Response('{}', { status: 200 });
+  };
+  const watcher = createTurnWatcher({ desktop, getConfig: () => config, readRegistry: () => registry, now: () => clock, fetchImpl });
+  await watcher.tick(); // watch off: nothing read
+  clock = 9000;
+  config = { ceo: { callerId: 'hermes:vela-lab', url: 'http://127.0.0.1:1/p/vela-lab/webhooks/vela-ceo', secret: 's' } };
+  await watcher.tick(); // first read: the turn at 5000 predates it and is only seeded
+  await watcher.tick();
+  assert.equal(sent.length, 0);
+});
+
 test('ceoLineage: open entries whose parent chain reaches the CEO caller; never a CEO entry, a closed link or a loop', () => {
   const CEO = 'hermes:vela-lab';
   const entry = (id, parentId, kind = 'worker', state = 'open') => ({ id, parentId, kind, state });
@@ -349,9 +370,16 @@ test('direct start without the capture: falls back to the starter when one is se
   withStarter.setTitle = async () => {};
   const a = await setup(withStarter, { starter: STARTER, ceo: { callerId: 'hermes:vela-ceo' } });
   const fell = await a.call('/v1/start', { title: 'Vela OSS Core lead 2', prompt: 'p' });
-  assert.equal(fell.status, 200);
-  assert.equal(fell.body.path, 'starter');
+  assert.equal(fell.status, 403); // the gate would judge the starter, not the CEO: a scoped caller may not fall back to it
+  assert.match(fell.body.error, /start via the starter refused/);
   a.server.close();
+  const unscoped = fakeDesktop();
+  unscoped.setTitle = async () => {};
+  const u = await setup(unscoped, { starter: STARTER });
+  const viaStarter = await u.call('/v1/start', { title: 'Vela OSS Core lead 2', prompt: 'p' });
+  assert.equal(viaStarter.status, 200); // no ceo.callerId: no CEO uses the bridge, the starter path is unchanged
+  assert.equal(viaStarter.body.path, 'starter');
+  u.server.close();
   const alone = fakeDesktop();
   alone.startTopLevel = noCapture;
   alone.setTitle = async () => {};

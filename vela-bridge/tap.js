@@ -383,7 +383,7 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
     return { session_id: sessionId, title: input.title, path: 'direct', warnings };
   }
 
-  async function startTopLevel(body) {
+  async function startTopLevel(body, inScope = () => {}) {
     const config = getConfig();
     if (typeof body.title !== 'string' || typeof body.prompt !== 'string' || body.title.trim() === '' || body.prompt.trim() === '') throw new HttpError(400, 'title and prompt are required');
     const callerId = config.ceo && typeof config.ceo.callerId === 'string' ? config.ceo.callerId : null;
@@ -397,6 +397,8 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
     }
     const via = typeof body.via === 'string' ? body.via : config.starter;
     if (typeof via !== 'string') throw new HttpError(400, 'cannot open a top-level session: set ceo.callerId (the CEO\'s launcher id, direct path) or "starter" (a session id), or pass "via"');
+    // The gate judges `via`, not ceo.callerId, so a scoped caller may start only through a session in its lineage.
+    inScope(via, typeof body.via === 'string' ? 'start via' : 'start via the starter');
     const args = { initiation: 'user_asked', context: 'fresh', title: body.title, prompt: body.prompt, background: typeof body.background === 'string' ? body.background : `Opened through the Vela bridge for the Vela CEO. ${body.title} works by its role charter and reports at the end of every turn.` };
     for (const key of ['cwd', 'model', 'effort']) if (typeof body[key] === 'string') args[key] = body[key];
     const text = await runTool(via, 'start_session', args);
@@ -431,10 +433,13 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
       const inScope = scopeCheck(config, request.headers, readRegistry, dispatcherSecret);
       if (url.pathname === '/v1/tool' && !READ_ONLY_TOOLS.has(body.tool)) {
         inScope(body.as, `${body.tool} as`);
-        if (body.args && typeof body.args === 'object') inScope(body.args.session_id, `${body.tool} on`);
+        if (body.args && typeof body.args === 'object') {
+          inScope(body.args.session_id, `${body.tool} on`);
+          inScope(body.args.to_session_id, `${body.tool} to`);
+          if ('session_ids' in body.args) for (const id of Array.isArray(body.args.session_ids) ? body.args.session_ids : [body.args.session_ids]) inScope(id, `${body.tool} on`);
+        }
       }
       if (url.pathname === '/v1/wake') inScope(body.session_id, 'wake of');
-      if (url.pathname === '/v1/start' && typeof body.via === 'string') inScope(body.via, 'start via');
       if (url.pathname === '/v1/reparent') {
         inScope(body.session_id, 'reparent of');
         inScope(body.to_session_id, 'reparent to');
@@ -453,7 +458,7 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
         return send(200, { ok: true });
       }
       if (url.pathname === '/v1/start') {
-        const result = await startTopLevel(body);
+        const result = await startTopLevel(body, inScope);
         log(`start top-level ${result.session_id}`);
         return send(200, { ok: true, ...result });
       }
@@ -504,8 +509,8 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
  * Desktop already reports side sessions to their parent), is not archived, is in the CEO's lineage
  * (`ceoLineage`, registry read when a turn end is seen) and, when `ceo.watchTitlePrefix` is set, its
  * title starts with it. A turn end = the session is idle and its last activity differs from the last one handled
- * (seeded when the session is first seen, unless it is idle with activity after the watcher started: a new
- * session whose first turn ended between two ticks), so short turns between ticks and queued follow-ups are not
+ * (seeded when the session is first seen, unless it is idle with activity after the previous successful read:
+ * a new session whose first turn ended between two reads), so short turns between ticks and queued follow-ups are not
  * missed. The report is the session's last turn report (transcript). A failed post is retried on the
  * next ticks (3 tries) with the same request id. Nothing is read while no CEO channel is configured,
  * and a failing Desktop read backs off for a minute.
@@ -513,9 +518,9 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
 function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fetch, readRegistry = readRegistryFile, outbox = null, now = Date.now }) {
   // session id -> last activity handled; with the outbox it starts from the persisted map (restart safe)
   const handled = new Map(outbox ? Object.entries(outbox.seen()) : []);
-  // A session first seen idle whose last activity is after this moment appeared and ended its first turn
-  // between two ticks (a fast probe): that is a turn end, not a seed.
-  const startedAt = now();
+  // A session first seen idle whose last activity is after the previous successful read appeared and ended its
+  // first turn between two reads (a fast probe): that is a turn end, not a seed. The first read seeds everything.
+  let lastReadAt = null;
   const markHandled = (id, activity) => {
     handled.set(id, activity);
     if (outbox) outbox.setSeen(id, activity);
@@ -547,12 +552,15 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
       return;
     }
     let states;
+    const readAt = now();
     try {
       states = await desktop.turnStates();
     } catch (error) {
       skip = 12;
       throw error;
     }
+    const since = lastReadAt;
+    lastReadAt = readAt;
     const prefix = typeof ceo.watchTitlePrefix === 'string' ? ceo.watchTitlePrefix : '';
     let lineage;
     const inLineage = (id) => {
@@ -574,7 +582,7 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
       const activity = String(s.activity ?? s.lastActivityAt ?? '');
       if (!handled.has(s.id)) {
         const at = typeof s.activity === 'number' ? s.activity : Date.parse(activity);
-        if (s.running || !Number.isFinite(at) || at < startedAt) {
+        if (s.running || since === null || !Number.isFinite(at) || at < since) {
           markHandled(s.id, activity);
           continue;
         }

@@ -155,6 +155,8 @@ test('caller scope: with ceo.callerId, tool-as / wake / start via / reparent / s
   assert.equal((await call('POST', '/v1/tool', { as: CHILD, tool: 'archive_session', args: { session_id: CHILD } })).status, 200);
   assert.equal((await call('POST', '/v1/tool', { as: CHILD, tool: 'archive_session', args: { session_id: MANAGER } })).status, 403);
   assert.equal((await call('POST', '/v1/tool', { as: MANAGER, tool: 'get_usage', args: {} })).status, 200);
+  assert.equal((await call('POST', '/v1/tool', { as: CHILD, tool: 'move_sessions', args: { session_ids: [MANAGER], section_id: 'cg-1' } })).status, 403);
+  assert.equal((await call('POST', '/v1/tool', { as: CHILD, tool: 'detach_session', args: { session_id: CHILD, to_session_id: MANAGER } })).status, 403);
   assert.equal((await call('POST', '/v1/start', { title: 'Vela OSS Probe 9', prompt: 'x', via: MANAGER })).status, 403);
   assert.equal((await call('POST', '/v1/reparent', { session_id: CHILD, to_session_id: MANAGER })).status, 403);
   assert.equal((await call('POST', '/v1/section', { session_ids: [CHILD, MANAGER], section_id: 'cg-1' })).status, 403);
