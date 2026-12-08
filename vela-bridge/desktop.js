@@ -218,6 +218,28 @@ function createDesktopAdapter({ buildDir, requireImpl = require, globalRef = glo
       const outcome = await load().manager.sendMessage(sessionId, text, undefined, { origin: { kind: 'auto-continuation' }, messageUuid: crypto.randomUUID() });
       if (outcome && outcome.delivered === false && !outcome.queued) throw new Error(`not delivered: ${outcome.reason || 'unknown reason'}`);
     },
+    /**
+     * Open tool-permission prompts of every session, from Desktop's own permission broker
+     * (`manager.permissionBroker.getPendingRequestsForSession`, checked on 18.19841.1). Fails closed when absent.
+     */
+    async pendingPermissions() {
+      const { manager } = load();
+      const broker = manager.permissionBroker;
+      if (!broker || typeof broker.getPendingRequestsForSession !== 'function') throw new Error('Claude Desktop permission broker not found (app version changed?)');
+      const out = [];
+      for (const s of manager.sessions.values()) {
+        for (const p of broker.getPendingRequestsForSession(s.sessionId) || []) {
+          if (p && typeof p.requestId === 'string') out.push({ sessionId: s.sessionId, title: s.title || '', requestId: p.requestId, toolName: String(p.toolName || ''), input: p.input === undefined ? null : p.input });
+        }
+      }
+      return out;
+    },
+    /** Answers one prompt the way its card would: 'allow' = Desktop's "once", 'deny' = deny. Never "always". */
+    async respondPermission(requestId, decision) {
+      const { manager } = load();
+      if (typeof manager.respondToToolPermission !== 'function') throw new Error('Claude Desktop respondToToolPermission not found (app version changed?)');
+      await manager.respondToToolPermission(requestId, decision === 'allow' ? 'once' : 'deny');
+    },
   };
 }
 

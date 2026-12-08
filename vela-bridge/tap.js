@@ -19,6 +19,9 @@
 //                                       Desktop's "Nest under" (display parent; null = un-nest), no cycles
 //   POST /v1/section  {session_ids, section_id}
 //                                       Desktop's "Move to section" (ccd_sidebar move_sessions; needs the app window)
+//   GET  /v1/permissions             open permission prompts (dispatcher only)
+//   POST /v1/permissions/respond {sessionId, requestId, decision, approval}  answer one prompt, only with
+//                                       Yair's phone signature over that exact prompt (permissions.js)
 // Turn-end watcher: when a top-level session in the CEO's lineage (launcher registry: opened by
 // `ceo.callerId` or nested under one of its reports; never a CEO entry) ends a turn, its last turn
 // report goes to the CEO like /v1/ceo (from = title), with a stable x-request-id per turn so a retry
@@ -37,6 +40,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const permissions = require('./permissions.js');
 const { createInboundOutbox, inboundConfigured } = require('./inbound.js');
 
 const DEFAULT_PORT = 47840;
@@ -278,7 +282,10 @@ function scopeCheck(config, headers, readRegistry, dispatcherSecret) {
   };
 }
 
-function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, outbox = null, readRegistry = readRegistryFile, dispatcherSecret = () => null }) {
+function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, outbox = null, readRegistry = readRegistryFile, dispatcherSecret = () => null, pinFile = permissions.defaultPinFile(), now = Date.now }) {
+  /** Signed approvals already applied (the prompt id in the payload also makes each one single-use). */
+  const usedApprovals = new Set();
+  const readPinNow = () => permissions.readPin(getConfig().approvalKeyFile || pinFile);
   async function runTool(as, tool, args) {
     if (REFUSED_TOOLS.has(tool)) throw new HttpError(403, `${tool} is not available through the bridge; deleting or clearing a session stays with the person at the keyboard`);
     const server = ALLOWED_TOOLS[tool];
@@ -427,6 +434,24 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
       const url = new URL(request.url || '/', 'http://127.0.0.1');
       if (request.method === 'GET' && url.pathname === '/v1/sessions') {
         return send(200, { sessions: await desktop.listSessions() });
+      }
+      if (url.pathname === '/v1/permissions' || url.pathname === '/v1/permissions/respond') {
+        if (!isDispatcher(request.headers, dispatcherSecret())) throw new HttpError(403, 'permission prompts are the dispatcher\'s only');
+        if (typeof desktop.pendingPermissions !== 'function') throw new HttpError(503, 'permission prompts are not available in this build');
+        if (request.method === 'GET' && url.pathname === '/v1/permissions') return send(200, { prompts: await desktop.pendingPermissions() });
+        if (request.method !== 'POST' || url.pathname !== '/v1/permissions/respond') throw new HttpError(404, 'not found');
+        const body = await readBody(request);
+        const prompt = (await desktop.pendingPermissions()).find((p) => p.sessionId === body.sessionId && p.requestId === body.requestId);
+        if (!prompt) throw new HttpError(404, 'that prompt is no longer open');
+        const why = permissions.refusal({ approval: body.approval, decision: body.decision, prompt, pin: readPinNow(), now: now(), used: usedApprovals });
+        if (why !== null) {
+          log(`permission answer refused for ${prompt.sessionId}/${prompt.requestId}: ${why}`);
+          throw new HttpError(403, `refused: ${why}`);
+        }
+        usedApprovals.add(body.approval.requestId.toLowerCase());
+        await desktop.respondPermission(prompt.requestId, body.decision);
+        log(`permission ${body.decision} for ${prompt.sessionId}/${prompt.requestId} (${prompt.toolName}), signed on the phone`);
+        return send(200, { ok: true });
       }
       if (request.method !== 'POST') throw new HttpError(404, 'not found');
       const body = await readBody(request);
