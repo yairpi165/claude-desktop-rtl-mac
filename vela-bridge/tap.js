@@ -458,6 +458,25 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
     return { session_id: child, path: 'starter', warnings };
   }
 
+  /**
+   * Senders. The bridge knows one thing about a caller: which credential it proved (the dispatcher secret, or
+   * only the bridge token, which is scoped to the CEO's lineage). Text it delivers into a session (`/v1/wake`,
+   * `/v1/tool send_message`) starts with that credential, `[bridge: dispatcher]` or `[bridge: bridge token]`;
+   * only that leading stamp is the bridge's, anything after it is the caller's text. A `/v1/ceo` `from` is the
+   * caller's claim: shown as written for the dispatcher, else as `unverified: <claim>` (marker first, so no cut
+   * can drop it). Which session sent something is not proven until each caller has its own credential.
+   */
+  const callerStamp = (caller) => `[bridge: ${caller}]`;
+  const ceoSender = (caller, from) => {
+    const claimed = String(from || 'unknown')
+      .replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, ' ')
+      .replace(/[[\]]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const name = caller === 'dispatcher' ? claimed || 'unknown' : `unverified: ${claimed || 'unknown'}`;
+    return [...name].slice(0, 100).join(''); // whole characters, within the inbound route's source limit
+  };
+
   return async function handle(request, response) {
     const send = (status, value) => {
       response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
@@ -499,6 +518,7 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
       }
       if (request.method !== 'POST') throw new HttpError(404, 'not found');
       const body = await readBody(request);
+      const caller = isDispatcher(request.headers, dispatcherSecret()) ? 'dispatcher' : 'bridge token';
       const inScope = scopeCheck(config, request.headers, readRegistry, dispatcherSecret);
       if (url.pathname === '/v1/tool' && !READ_ONLY_TOOLS.has(body.tool)) {
         inScope(body.as, `${body.tool} as`);
@@ -515,14 +535,16 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
       }
       if (url.pathname === '/v1/section') for (const id of Array.isArray(body.session_ids) ? body.session_ids : []) inScope(id, 'section move of');
       if (url.pathname === '/v1/tool') {
-        const text = await runTool(body.as, body.tool, body.args);
+        const args = body.tool === 'send_message' && body.args && typeof body.args.message === 'string' ? { ...body.args, message: `${callerStamp(caller)} ${body.args.message}` } : body.args;
+        const text = await runTool(body.as, body.tool, args);
         log(`tool ${body.tool} as ${body.as}`);
         return send(200, { ok: true, text });
       }
       if (url.pathname === '/v1/wake') {
         if (typeof body.session_id !== 'string' || typeof body.text !== 'string' || body.text.trim() === '') throw new HttpError(400, 'session_id and text are required');
         if (!(await desktop.sessionExists(body.session_id))) throw new HttpError(404, `session "${body.session_id}" not found`);
-        await desktop.wake(body.session_id, body.text);
+        // The bridge names the credential it checked; text after it is the caller's own (it may carry a [from …] label).
+        await desktop.wake(body.session_id, `${callerStamp(caller)} ${body.text}`);
         log(`wake ${body.session_id}`);
         return send(200, { ok: true });
       }
@@ -550,18 +572,18 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
           const key = typeof body.idempotency_key === 'string' ? body.idempotency_key : `ceo-msg:${crypto.randomUUID()}`;
           let queued;
           try {
-            queued = outbox.enqueue({ key, source: String(body.from || 'unknown'), text: body.text });
+            queued = outbox.enqueue({ key, source: ceoSender(caller, body.from), text: body.text });
           } catch (error) {
             throw new HttpError(400, error.message);
           }
           await outbox.flush();
           const delivered = !outbox.pending().some((item) => item.key === key);
-          log(`ceo message from ${body.from}: ${delivered ? 'admitted' : 'queued'}`);
+          log(`ceo message from ${ceoSender(caller, body.from)}: ${delivered ? 'admitted' : 'queued'}`);
           return send(200, { ok: true, status: delivered ? 'admitted' : 'queued', idempotency_key: key, duplicate: !queued });
         }
         if (typeof ceo.url !== 'string' || typeof ceo.secret !== 'string') throw new HttpError(503, 'no CEO channel configured (ceo.inbound, or ceo.url / ceo.secret in vela-bridge.json)');
-        await postSigned(ceo.url, ceo.secret, { event_type: 'vela_desktop_message', from: String(body.from || 'unknown'), text: body.text, ts: new Date().toISOString() }, fetchImpl);
-        log(`ceo message from ${body.from}`);
+        await postSigned(ceo.url, ceo.secret, { event_type: 'vela_desktop_message', from: ceoSender(caller, body.from), text: body.text, ts: new Date().toISOString() }, fetchImpl);
+        log(`ceo message from ${ceoSender(caller, body.from)}`);
         return send(200, { ok: true });
       }
       throw new HttpError(404, 'not found');

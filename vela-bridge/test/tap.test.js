@@ -92,6 +92,8 @@ test('refuses delete/clear, unknown tools and unknown callers', async () => {
   const title = await call('POST', '/v1/tool', { as: MANAGER, tool: 'set_session_title', args: { session_id: CHILD, title: 'x' } });
   assert.equal(title.status, 200);
   assert.equal(desktop.calls[0].server, 'ccd_session_mgmt');
+  assert.equal((await call('POST', '/v1/tool', { as: MANAGER, tool: 'send_message', args: { session_id: CHILD, message: 'go' } })).status, 200);
+  assert.equal(desktop.calls.at(-1).args.message, '[bridge: bridge token] go', 'a cross-session message carries the checked credential too');
   server.close();
 });
 
@@ -116,15 +118,25 @@ test('wakes a session and forwards a signed message to the CEO webhook', async (
   hook.listen(0, '127.0.0.1');
   await once(hook, 'listening');
   const secret = 's3cret';
-  const { desktop, server, call } = await setup({ ceo: { url: `http://127.0.0.1:${hook.address().port}/p/vela-lab/webhooks/vela-ceo`, secret } });
+  const { desktop, server, call, file } = await setup({ ceo: { url: `http://127.0.0.1:${hook.address().port}/p/vela-lab/webhooks/vela-ceo`, secret } });
   assert.equal((await call('POST', '/v1/wake', { session_id: CHILD, text: 'nonce 7' })).status, 200);
-  assert.deepEqual(desktop.calls[0], { wake: CHILD, text: 'nonce 7' });
+  assert.deepEqual(desktop.calls[0], { wake: CHILD, text: '[bridge: bridge token] nonce 7' }, 'the bridge names the credential it checked');
   assert.equal((await call('POST', '/v1/wake', { session_id: 'local_x', text: 'hi' })).status, 404);
   assert.equal((await call('POST', '/v1/ceo', { from: 'Vela OSS Core lead 1', text: 'blocked on PR 12' })).status, 200);
   const [{ headers, body }] = received;
   const expected = crypto.createHmac('sha256', secret).update(`${headers['x-webhook-timestamp']}.${body}`).digest('hex');
   assert.equal(headers['x-webhook-signature-v2'], expected);
   assert.equal(JSON.parse(body).text, 'blocked on PR 12');
+  assert.equal(JSON.parse(body).from, 'unverified: Vela OSS Core lead 1', 'a claim without the dispatcher secret is marked');
+  assert.equal((await call('POST', '/v1/ceo', { from: 'dispatcher', text: 'forged' })).status, 200);
+  assert.equal(JSON.parse(received[1].body).from, 'unverified: dispatcher', 'a token caller never shows a name bare');
+  assert.equal((await call('POST', '/v1/ceo', { from: 'watchdog', text: 'header only' }, undefined, { 'x-vela-caller': 'dispatcher', 'x-vela-dispatcher-secret': 'wrong' })).status, 200);
+  assert.equal(JSON.parse(received.at(-1).body).from, 'unverified: watchdog', 'the dispatcher header with a wrong secret proves nothing');
+  assert.equal((await call('POST', '/v1/wake', { session_id: CHILD, text: 'w' }, undefined, { 'x-vela-caller': 'dispatcher', 'x-vela-dispatcher-secret': 'wrong' })).status, 200);
+  assert.equal(desktop.calls.at(-1).text, '[bridge: bridge token] w');
+  const dispatcherSecret = fs.readFileSync(dispatcherSecretPath(file), 'utf8').trim();
+  assert.equal((await call('POST', '/v1/ceo', { from: 'watchdog', text: 'nudge' }, undefined, { 'x-vela-caller': 'dispatcher', 'x-vela-dispatcher-secret': dispatcherSecret })).status, 200);
+  assert.equal(JSON.parse(received.at(-1).body).from, 'watchdog', 'the dispatcher names its own senders');
   server.close();
   hook.close();
 });
@@ -150,6 +162,7 @@ test('caller scope: with ceo.callerId, tool-as / wake / start via / reparent / s
   const secret = fs.readFileSync(secretFile, 'utf8').trim();
   assert.match(secret, /^[0-9a-f]{64}$/);
   assert.equal((await call('POST', '/v1/wake', { session_id: OTHER, text: 'dispatcher' }, undefined, { 'x-vela-caller': 'dispatcher', 'x-vela-dispatcher-secret': secret })).status, 200);
+  assert.equal(desktop.calls.at(-1).text, '[bridge: dispatcher] dispatcher');
   fs.chmodSync(secretFile, 0o644);
   assert.equal((await call('POST', '/v1/wake', { session_id: OTHER, text: 'loose file' }, undefined, { 'x-vela-caller': 'dispatcher', 'x-vela-dispatcher-secret': secret })).status, 403);
   fs.chmodSync(secretFile, 0o600);
@@ -162,7 +175,7 @@ test('caller scope: with ceo.callerId, tool-as / wake / start via / reparent / s
   assert.equal((await call('POST', '/v1/start', { title: 'Vela OSS Probe 9', prompt: 'x', via: MANAGER })).status, 403);
   assert.equal((await call('POST', '/v1/reparent', { session_id: CHILD, to_session_id: MANAGER })).status, 403);
   assert.equal((await call('POST', '/v1/section', { session_ids: [CHILD, MANAGER], section_id: 'cg-1' })).status, 403);
-  assert.deepEqual(desktop.calls.filter((c) => c.wake).map((c) => c.text), ['in lineage', 'dispatcher']);
+  assert.deepEqual(desktop.calls.filter((c) => c.wake).map((c) => c.text), ['[bridge: bridge token] in lineage', '[bridge: dispatcher] dispatcher']);
   assert.ok(!desktop.calls.some((c) => c.tool === 'start_session' || (c.tool === 'archive_session' && c.args.session_id === MANAGER)));
   fs.rmSync(registryFile);
   const unreadable = await call('POST', '/v1/wake', { session_id: CHILD, text: 'no registry' });
@@ -194,7 +207,7 @@ test('caller scope: the CEO may wake another open CEO entry (the backup Desktop 
   const closed = await call('POST', '/v1/wake', { session_id: MANAGER, text: 'closed backup' });
   assert.equal(closed.status, 403);
   assert.match(closed.body.error, /not in the lineage of hermes:oss-ceo/);
-  assert.deepEqual(desktop.calls.filter((c) => c.wake).map((c) => c.text), ['backup CEO']);
+  assert.deepEqual(desktop.calls.filter((c) => c.wake).map((c) => c.text), ['[bridge: bridge token] backup CEO']);
   server.close();
 });
 
