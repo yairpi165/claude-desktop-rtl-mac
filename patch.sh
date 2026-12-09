@@ -230,6 +230,63 @@ build_font_injector() {
 # ---------------------------------------------------------------------------
 # Install
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Stable signing identity
+# ---------------------------------------------------------------------------
+# An ad-hoc signature changes on every build, so macOS treats every reinstall
+# as a new app and asks again for the "Claude Safe Storage" keychain item.
+# Signing with one fixed self-signed certificate keeps the designated
+# requirement (identifier + certificate leaf hash) the same across builds, so
+# "Always Allow" survives reinstalls. Create it once with --make-cert.
+SIGN_IDENTITY="${RTL_SIGN_IDENTITY:-Claude-RTL Signing}"
+
+# Prints the identity codesign should use: the stable one when it is in the
+# keychain, otherwise "-" (ad-hoc, the old behaviour).
+pick_sign_identity() {
+    if security find-identity -p codesigning 2>/dev/null | grep -qF "\"$SIGN_IDENTITY\""; then
+        echo "$SIGN_IDENTITY"
+    else
+        echo "-"
+    fi
+}
+
+make_signing_cert() {
+    step "Creating signing certificate \"$SIGN_IDENTITY\"..."
+    if security find-identity -p codesigning 2>/dev/null | grep -qF "\"$SIGN_IDENTITY\""; then
+        success "Already in your keychain. Nothing to do."
+        return 0
+    fi
+    local ossl=/usr/bin/openssl dir pass
+    [ -x "$ossl" ] || die "/usr/bin/openssl not found."
+    dir=$(mktemp -d)
+    cat > "$dir/cfg" <<CFG
+[req]
+distinguished_name=dn
+x509_extensions=ext
+prompt=no
+[dn]
+CN=$SIGN_IDENTITY
+[ext]
+basicConstraints=critical,CA:false
+keyUsage=critical,digitalSignature
+extendedKeyUsage=critical,codeSigning
+CFG
+    # macOS's LibreSSL writes a PKCS#12 that `security import` accepts.
+    "$ossl" req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$dir/cfg" \
+        -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>/dev/null || { rm -rf "$dir"; die "Could not create the certificate."; }
+    pass=$("$ossl" rand -hex 16)
+    "$ossl" pkcs12 -export -inkey "$dir/key.pem" -in "$dir/cert.pem" -name "$SIGN_IDENTITY" \
+        -out "$dir/id.p12" -passout "pass:$pass" || { rm -rf "$dir"; die "Could not package the certificate."; }
+    # -T lets codesign use the key; macOS may still ask once ("codesign wants
+    # to sign using key ..."): answer Always Allow.
+    security import "$dir/id.p12" -k "$HOME/Library/Keychains/login.keychain-db" -P "$pass" -T /usr/bin/codesign >/dev/null \
+        || { rm -rf "$dir"; die "Could not import the certificate into the login keychain."; }
+    rm -rf "$dir"
+    success "Created. The next --install signs with it."
+    log "After that install, macOS asks once more for \"Claude Safe Storage\": choose Always Allow."
+    log "From then on the question no longer comes back after reinstalls."
+}
+
 install_patch() {
     echo -e "\n${BOLD}${CYAN}=======================================================${NC}"
     echo -e "${BOLD}${CYAN}     Claude Desktop RTL Patcher — Install${NC}"
@@ -369,9 +426,17 @@ install_patch() {
     success "ASAR integrity fuse disabled."
 
     # --- Re-sign ---
-    step "Re-signing with ad-hoc signature..."
-    log "The original code signature is invalidated by our changes."
-    log "An ad-hoc signature allows macOS to run the modified app."
+    SIGN_WITH=$(pick_sign_identity)
+    if [ "$SIGN_WITH" = "-" ]; then
+        step "Re-signing with ad-hoc signature..."
+        log "The original code signature is invalidated by our changes."
+        log "An ad-hoc signature allows macOS to run the modified app."
+        log "Tip: ./patch.sh --make-cert once, so the keychain prompt stops coming back after each install."
+    else
+        step "Re-signing with \"$SIGN_WITH\"..."
+        log "The original code signature is invalidated by our changes."
+        log "A fixed certificate keeps the keychain approval across reinstalls."
+    fi
 
     # Preserve entitlements from the original. Without these, features that
     # check for entitlements at runtime fail — notably Cowork, which calls
@@ -387,12 +452,12 @@ install_patch() {
         /usr/libexec/PlistBuddy -c "Delete :com.apple.developer.team-identifier" "$ENTITLEMENTS_FILE" 2>/dev/null || true
         /usr/libexec/PlistBuddy -c "Delete :keychain-access-groups" "$ENTITLEMENTS_FILE" 2>/dev/null || true
         log "Preserving entitlements from original (incl. virtualization for Cowork)..."
-        codesign --force --deep --sign - --entitlements "$ENTITLEMENTS_FILE" "$PATCHED_APP" 2>&1 | while IFS= read -r line; do
+        codesign --force --deep --sign "$SIGN_WITH" --entitlements "$ENTITLEMENTS_FILE" "$PATCHED_APP" 2>&1 | while IFS= read -r line; do
             log "$line"
         done
     else
         warn "Could not extract entitlements from original — Cowork will not work."
-        codesign --force --deep --sign - "$PATCHED_APP" 2>&1 | while IFS= read -r line; do
+        codesign --force --deep --sign "$SIGN_WITH" "$PATCHED_APP" 2>&1 | while IFS= read -r line; do
             log "$line"
         done
     fi
@@ -494,6 +559,9 @@ usage() {
     echo "  --install         Install the RTL patch (creates ~/Applications/Claude-RTL.app)"
     echo "  --uninstall       Remove the patched app"
     echo "  --status          Show current patch status"
+    echo "  --make-cert       Create a fixed signing certificate (once), so macOS stops asking"
+    echo "                    for the keychain after every install. Name: RTL_SIGN_IDENTITY"
+    echo "                    (default \"Claude-RTL Signing\")"
     echo "  --font NAME       Use NAME as the font for RTL (Hebrew/Arabic/Persian) text."
     echo "                    Default: no font change. Vazirmatn (Persian/Arabic) is bundled in"
     echo "                    fonts/ and can be enabled with --font Vazirmatn. Drop your own"
@@ -537,7 +605,7 @@ interactive_menu() {
 ACTION=""
 while [ $# -gt 0 ]; do
     case "$1" in
-        --install|--uninstall|--status)
+        --install|--uninstall|--status|--make-cert)
             [ -n "$ACTION" ] && { err "Multiple action flags given: $ACTION and $1"; exit 1; }
             ACTION="$1"; shift ;;
         --help|-h)
@@ -558,6 +626,7 @@ case "$ACTION" in
     --install)   install_patch ;;
     --uninstall) uninstall_patch ;;
     --status)    show_status ;;
+    --make-cert) make_signing_cert ;;
     "")
         # If --font was given without an action, the user clearly wanted a
         # flag-driven invocation — don't silently drop into the menu.
