@@ -98,6 +98,18 @@ function ceoLineage(registry, callerId) {
   return lineage;
 }
 
+/**
+ * Open registry entries of kind `ceo` other than `callerId`: the backup Desktop CEO the company CEO may
+ * wake (`/v1/wake` only). They stay out of the lineage, so their turns are never relayed to the CEO.
+ */
+function ceoPeers(registry, callerId) {
+  const peers = new Set();
+  for (const entry of (registry && Array.isArray(registry.sessions) ? registry.sessions : [])) {
+    if (entry && entry.state === 'open' && entry.kind === 'ceo' && typeof entry.id === 'string' && entry.id !== callerId) peers.add(entry.id);
+  }
+  return peers;
+}
+
 function readRegistryFile(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
@@ -257,7 +269,8 @@ const READ_ONLY_TOOLS = new Set(['get_usage', 'list_sessions', 'get_session', 'l
  * `x-vela-dispatcher-secret` equal, in constant time, to the 0600 dispatcher secret file) acts for the CEO (`ceo.callerId`),
  * so the sessions it acts as or on (`/v1/tool` as + args.session_id, `/v1/wake`, `/v1/start` via,
  * `/v1/reparent`, `/v1/section`) must be in the CEO's registry lineage. The company CEO's lineage is its
- * whole registered tree; the Lab CEO's is its probes. Without `ceo.callerId` nothing is scoped (no CEO
+ * whole registered tree; the Lab CEO's is its probes. A wake (`/v1/wake`, nothing else) may also reach
+ * another open CEO entry (`ceoPeers`: the backup Desktop CEO). Without `ceo.callerId` nothing is scoped (no CEO
  * uses the bridge). The header alone exempts nothing. Residual risk: any process of the same user can read
  * the secret file (accepted, step-6 security row).
  */
@@ -269,15 +282,19 @@ function scopeCheck(config, headers, readRegistry, dispatcherSecret) {
   const ceo = config.ceo || {};
   if (isDispatcher(headers, dispatcherSecret()) || typeof ceo.callerId !== 'string' || ceo.callerId === '') return () => {};
   let lineage;
-  return (id, what) => {
+  let peers;
+  return (id, what, { peerCeo = false } = {}) => {
     if (id === undefined || id === null) return;
     if (lineage === undefined) {
       try {
-        lineage = ceoLineage(readRegistry(typeof ceo.registryFile === 'string' ? ceo.registryFile : DEFAULT_REGISTRY), ceo.callerId);
+        const registry = readRegistry(typeof ceo.registryFile === 'string' ? ceo.registryFile : DEFAULT_REGISTRY);
+        lineage = ceoLineage(registry, ceo.callerId);
+        peers = ceoPeers(registry, ceo.callerId);
       } catch (error) {
         throw new HttpError(403, `${what} refused: the launcher registry is unreadable (${error.message})`);
       }
     }
+    if (typeof id === 'string' && peerCeo && peers.has(id)) return;
     if (typeof id !== 'string' || !lineage.has(id)) throw new HttpError(403, `${what} refused: ${id} is not in the lineage of ${ceo.callerId}`);
   };
 }
@@ -464,7 +481,7 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
           if ('session_ids' in body.args) for (const id of Array.isArray(body.args.session_ids) ? body.args.session_ids : [body.args.session_ids]) inScope(id, `${body.tool} on`);
         }
       }
-      if (url.pathname === '/v1/wake') inScope(body.session_id, 'wake of');
+      if (url.pathname === '/v1/wake') inScope(body.session_id, 'wake of', { peerCeo: true });
       if (url.pathname === '/v1/reparent') {
         inScope(body.session_id, 'reparent of');
         inScope(body.to_session_id, 'reparent to');
@@ -690,4 +707,4 @@ function startTap({ desktop, file = configPath(), log = (line) => console.log(`[
   return server;
 }
 
-module.exports = { startTap, createHandler, dispatcherSecretPath, createTurnWatcher, ceoLineage, loadConfig, runGate, postSigned, tokenMatches, ALLOWED_TOOLS, REFUSED_TOOLS };
+module.exports = { startTap, createHandler, dispatcherSecretPath, createTurnWatcher, ceoLineage, ceoPeers, loadConfig, runGate, postSigned, tokenMatches, ALLOWED_TOOLS, REFUSED_TOOLS };
