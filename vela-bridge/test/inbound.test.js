@@ -380,3 +380,80 @@ test('POST /v1/ceo with ceo.inbound: admitted when the route takes it, queued (2
   server.close();
   route.server.close();
 });
+
+// Plan item 0a-10: the vela-oss report-on-stop hook spools every turn's report of a Hermes CEO's direct report;
+// the watcher skips a turn whose status file shows that hook ran for it, and relays every other turn as before.
+async function spoolCase({ stamp, statusFiles }) {
+  const route = await fakeRoute();
+  const { dir, tokenFile } = tmpState();
+  const statusDir = path.join(dir, 'status');
+  fs.mkdirSync(statusDir, { recursive: true });
+  const T1 = Date.parse('2026-12-09T12:53:00.000Z');
+  const T2 = Date.parse('2026-12-09T12:53:58.895Z');
+  if (stamp !== undefined) fs.writeFileSync(path.join(statusDir, 'a9e5c3a7.json'), JSON.stringify({ session: 'a9e5c3a7', desktop_session: LEAD, at: new Date(T2 + stamp).toISOString(), state: 'in progress' }));
+  for (const [name, text] of statusFiles || []) fs.writeFileSync(path.join(statusDir, name), text);
+  const ceo = { callerId: 'hermes:oss-ceo', inbound: { url: route.url, tokenFile, conversationId: CONV } };
+  const registry = { version: 1, sessions: [{ id: 'hermes:oss-ceo', kind: 'ceo', parentId: '', state: 'open' }, { id: LEAD, kind: 'permanent', parentId: 'hermes:oss-ceo', state: 'open' }] };
+  const row = (activity) => ({ id: LEAD, title: 'Vela OSS Dev tooling lead 6', state: 'idle', lineageParentId: null, running: false, activity, lastTurnStopped: false });
+  let now = [row(T1)];
+  const desktop = { turnStates: async () => now, turnReport: async () => 'READY FOR MERGE #161 at 98294ec' };
+  const logs = [];
+  const make = () => createTurnWatcher({ desktop, getConfig: () => ({ ceo }), readRegistry: () => registry, outbox: createInboundOutbox({ getCeo: () => ceo, stateDir: dir }), log: (line) => logs.push(line), statusDir });
+  const w1 = make();
+  await w1.tick(); // seeds
+  now = [row(T2)];
+  await w1.tick(); // settling
+  await w1.tick(); // confirmed
+  return { route, logs, make, dir };
+}
+
+test('turn watcher: a turn the repo hook stamped (stop at or after activity - 30 s) is not relayed', async () => {
+  const { route, logs } = await spoolCase({ stamp: 108 }); // lead 6: turn end 12:53:58.895, status at 12:53:59.003
+  assert.equal(route.requests.length, 0);
+  assert.ok(logs.some((line) => /sent by the repo spool, not relayed/.test(line)));
+  route.server.close();
+  const early = await spoolCase({ stamp: -2000 }); // the Stop hook ran 2 s before Desktop moved the activity
+  assert.equal(early.route.requests.length, 0);
+  early.route.server.close();
+});
+
+test('turn watcher: no status file, or a stale stamp (session outside the repo, broken hook), relays as before', async () => {
+  for (const stamp of [undefined, -10 * 60 * 1000, -31000]) {
+    const { route } = await spoolCase({ stamp });
+    assert.equal(route.requests.length, 1, `stamp ${stamp}`);
+    assert.equal(route.requests[0].body.text, 'READY FOR MERGE #161 at 98294ec');
+    route.server.close();
+  }
+});
+
+test('turn watcher: an unreadable status folder or bad status files never stop the relay', async () => {
+  const bad = await spoolCase({ statusFiles: [['half.json', '{"desktop_session":'], ['other.json', JSON.stringify({ desktop_session: LEAD, at: 'not a date' })], ['vela-bridge-inbound.json', JSON.stringify({ component: 'vela-bridge-inbound', at: new Date().toISOString() })]] });
+  assert.equal(bad.route.requests.length, 1);
+  bad.route.server.close();
+  // A status path that is a file, not a folder.
+  const route = await fakeRoute();
+  const { dir, tokenFile } = tmpState();
+  const statusDir = path.join(dir, 'status-is-a-file');
+  fs.writeFileSync(statusDir, 'x');
+  const ceo = { callerId: 'hermes:oss-ceo', inbound: { url: route.url, tokenFile, conversationId: CONV } };
+  const registry = { version: 1, sessions: [{ id: 'hermes:oss-ceo', kind: 'ceo', parentId: '', state: 'open' }, { id: LEAD, kind: 'permanent', parentId: 'hermes:oss-ceo', state: 'open' }] };
+  let now = [{ id: LEAD, title: 'L', state: 'idle', lineageParentId: null, running: false, activity: 1000, lastTurnStopped: false }];
+  const desktop = { turnStates: async () => now, turnReport: async () => 'r' };
+  const watcher = createTurnWatcher({ desktop, getConfig: () => ({ ceo }), readRegistry: () => registry, outbox: createInboundOutbox({ getCeo: () => ceo, stateDir: dir }), statusDir });
+  await watcher.tick();
+  now = [{ ...now[0], activity: 2000 }];
+  await watcher.tick();
+  await watcher.tick();
+  assert.equal(route.requests.length, 1);
+  route.server.close();
+});
+
+test('turn watcher: a skipped turn stays handled across a restart (never relayed later)', async () => {
+  const { route, make } = await spoolCase({ stamp: 108 });
+  const w2 = make(); // Desktop restarts: seen/relayed come back from the outbox file
+  await w2.tick();
+  await w2.tick();
+  await w2.tick();
+  assert.equal(route.requests.length, 0);
+  route.server.close();
+});

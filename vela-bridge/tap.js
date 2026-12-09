@@ -604,6 +604,35 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
   };
 }
 
+/** How far before a turn end's activity time the repo hook's stop may be stamped and still count for that turn. */
+const SPOOLED_MARGIN_MS = 30000;
+
+/**
+ * Newest report-on-stop stamp per Desktop session: `<statusDir>/*.json`, written by the vela-oss report-on-stop
+ * hook on every stop (`desktop_session` = the `local_…` id, `at` = ISO time). The bridge only reads these files.
+ * A missing folder or a bad file yields nothing for it: never throws.
+ */
+function readStopStamps(statusDir) {
+  const stamps = new Map();
+  let names = [];
+  try {
+    names = fs.readdirSync(statusDir).filter((name) => name.endsWith('.json'));
+  } catch {
+    return stamps;
+  }
+  for (const name of names) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(statusDir, name), 'utf8'));
+      const at = raw && typeof raw.at === 'string' ? Date.parse(raw.at) : NaN;
+      if (!raw || typeof raw.desktop_session !== 'string' || !Number.isFinite(at)) continue;
+      if (!(stamps.get(raw.desktop_session) >= at)) stamps.set(raw.desktop_session, at);
+    } catch {
+      // unreadable or half-written: no stamp from this file
+    }
+  }
+  return stamps;
+}
+
 /**
  * Watches turn ends. A session counts when it is not a side session of anyone (no live spawn lineage;
  * Desktop already reports side sessions to their parent), is not archived, is in the CEO's lineage
@@ -617,8 +646,13 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
  * retry or a restart can never turn one report into two. A failed post is retried on the
  * next ticks (3 tries) with the same request id. Nothing is read while no CEO channel is configured,
  * and a failing Desktop read backs off for a minute.
+ * A turn the vela-oss repo already sends is skipped (plan item 0a-10): its report-on-stop hook spools every turn's
+ * last message of a Hermes CEO's direct report and the dispatcher sends each one under its own key, so a relay here
+ * would be a second copy. The proof is the hook's status file for the session stamped no earlier than
+ * SPOOLED_MARGIN_MS before the turn's activity; no stamp, or an older one (a session outside the repo, a broken
+ * hook), relays as before.
  */
-function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fetch, readRegistry = readRegistryFile, outbox = null, now = Date.now, paths = compiledPaths() }) {
+function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fetch, readRegistry = readRegistryFile, outbox = null, now = Date.now, paths = compiledPaths(), statusDir = path.join(path.dirname(paths.registry), 'status') }) {
   // session id -> last activity handled; with the outbox it starts from the persisted map (restart safe)
   const handled = new Map(outbox ? Object.entries(outbox.seen()) : []);
   // A session first seen idle whose last activity is after the previous successful read appeared and ended its
@@ -673,6 +707,13 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
     const since = lastReadAt;
     lastReadAt = readAt;
     const prefix = typeof ceo.watchTitlePrefix === 'string' ? ceo.watchTitlePrefix : '';
+    let stamps; // read once per tick, only when a confirmed turn end needs it
+    const spooledByRepo = (id, activity) => {
+      if (stamps === undefined) stamps = readStopStamps(statusDir);
+      const at = typeof activity === 'number' ? activity : Date.parse(activity);
+      const stamp = stamps.get(id);
+      return Number.isFinite(at) && stamp !== undefined && stamp >= at - SPOOLED_MARGIN_MS;
+    };
     let lineage;
     const inLineage = (id) => {
       if (lineage === undefined) {
@@ -712,6 +753,10 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
       settling.delete(s.id);
       markHandled(s.id, activity);
       if (s.state === 'archived' || s.lineageParentId || !s.title.startsWith(prefix) || !inLineage(s.id)) continue;
+      if (spooledByRepo(s.id, s.activity ?? s.lastActivityAt)) {
+        log(`turn end of ${s.id}: sent by the repo spool, not relayed`);
+        continue;
+      }
       const report = (await desktop.turnReport(s.id).catch(() => null)) || (s.lastTurnStopped ? '(turn stopped, no report)' : '(turn ended, no report)');
       const fingerprint = crypto.createHash('sha256').update(report).digest('hex').slice(0, 32);
       if (relayed.get(s.id) === fingerprint) {
@@ -778,7 +823,7 @@ function startTap({ desktop, file = configPath(), log = (line) => console.log(`[
   const server = http.createServer(createHandler({ desktop, getConfig, log, fetchImpl, outbox, dispatcherSecret, paths }));
   server.on('error', (error) => log(`server error: ${error.message}`));
   if (typeof desktop.turnStates === 'function') {
-    const watcher = createTurnWatcher({ desktop, getConfig, log, fetchImpl, outbox, paths });
+    const watcher = createTurnWatcher({ desktop, getConfig, log, fetchImpl, outbox, paths, ...(stateDir ? { statusDir: path.join(stateDir, 'status') } : {}) });
     let busy = false;
     const timer = setInterval(() => {
       if (busy) return;
@@ -792,4 +837,4 @@ function startTap({ desktop, file = configPath(), log = (line) => console.log(`[
   return server;
 }
 
-module.exports = { startTap, createHandler, dispatcherSecretPath, createTurnWatcher, ceoLineage, ceoPeers, loadConfig, runGate, postSigned, tokenMatches, ALLOWED_TOOLS, REFUSED_TOOLS };
+module.exports = { startTap, createHandler, dispatcherSecretPath, createTurnWatcher, readStopStamps, SPOOLED_MARGIN_MS, ceoLineage, ceoPeers, loadConfig, runGate, postSigned, tokenMatches, ALLOWED_TOOLS, REFUSED_TOOLS };
