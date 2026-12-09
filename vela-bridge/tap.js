@@ -19,7 +19,7 @@
 //                                       Desktop's "Nest under" (display parent; null = un-nest), no cycles
 //   POST /v1/section  {session_ids, section_id}
 //                                       Desktop's "Move to section" (ccd_sidebar move_sessions; needs the app window)
-//   GET  /v1/permissions             open permission prompts (dispatcher only)
+//   GET  /v1/permissions             open permission prompts of the company CEO's lineage (dispatcher only)
 //   POST /v1/permissions/respond {sessionId, requestId, decision, approval}  answer one prompt, only with
 //                                       Yair's phone signature over that exact prompt (permissions.js)
 // Turn-end watcher: when a top-level session in the CEO's lineage (launcher registry: opened by
@@ -299,10 +299,28 @@ function scopeCheck(config, headers, readRegistry, dispatcherSecret) {
   };
 }
 
-function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, outbox = null, readRegistry = readRegistryFile, dispatcherSecret = () => null, pinFile = permissions.defaultPinFile(), now = Date.now }) {
+function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, outbox = null, readRegistry = readRegistryFile, dispatcherSecret = () => null, pin = permissions.compiledPin(), now = Date.now }) {
   /** Signed approvals already applied (the prompt id in the payload also makes each one single-use). */
   const usedApprovals = new Set();
-  const readPinNow = () => permissions.readPin(getConfig().approvalKeyFile || pinFile);
+  /** The pin is compiled into the build (approval-pin.js); the config cannot name another key file. */
+  const pinned = permissions.checkPin(pin);
+  /**
+   * The sessions whose prompts may be listed and answered: the company CEO's lineage (compiled root, the
+   * default registry; `ceo.callerId` / `ceo.registryFile` do not widen it). Unreadable registry → none.
+   */
+  let registryError = null;
+  const companyLineage = () => {
+    try {
+      const lineage = ceoLineage(readRegistry(DEFAULT_REGISTRY), permissions.COMPANY_CEO_ID);
+      if (registryError !== null) log('permission prompts: launcher registry readable again');
+      registryError = null;
+      return lineage;
+    } catch (error) {
+      if (registryError !== error.message) log(`permission prompts: launcher registry unreadable (${error.message}); none listed or answered`);
+      registryError = error.message;
+      return new Set();
+    }
+  };
   async function runTool(as, tool, args) {
     if (REFUSED_TOOLS.has(tool)) throw new HttpError(403, `${tool} is not available through the bridge; deleting or clearing a session stays with the person at the keyboard`);
     const server = ALLOWED_TOOLS[tool];
@@ -455,12 +473,21 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
       if (url.pathname === '/v1/permissions' || url.pathname === '/v1/permissions/respond') {
         if (!isDispatcher(request.headers, dispatcherSecret())) throw new HttpError(403, 'permission prompts are the dispatcher\'s only');
         if (typeof desktop.pendingPermissions !== 'function') throw new HttpError(503, 'permission prompts are not available in this build');
-        if (request.method === 'GET' && url.pathname === '/v1/permissions') return send(200, { prompts: await desktop.pendingPermissions() });
+        const company = (prompts) => {
+          const lineage = companyLineage();
+          return (Array.isArray(prompts) ? prompts : []).filter((p) => p && lineage.has(p.sessionId));
+        };
+        if (request.method === 'GET' && url.pathname === '/v1/permissions') return send(200, { prompts: company(await desktop.pendingPermissions()) });
         if (request.method !== 'POST' || url.pathname !== '/v1/permissions/respond') throw new HttpError(404, 'not found');
         const body = await readBody(request);
         const prompt = (await desktop.pendingPermissions()).find((p) => p.sessionId === body.sessionId && p.requestId === body.requestId);
         if (!prompt) throw new HttpError(404, 'that prompt is no longer open');
-        const why = permissions.refusal({ approval: body.approval, decision: body.decision, prompt, pin: readPinNow(), now: now(), used: usedApprovals });
+        if (company([prompt]).length === 0) {
+          // Same answer as an absent prompt (the list hides it too); the reason goes to the log only.
+          log(`permission answer refused for ${prompt.sessionId}/${prompt.requestId}: not in the company CEO's lineage`);
+          throw new HttpError(404, 'that prompt is no longer open');
+        }
+        const why = permissions.refusal({ approval: body.approval, decision: body.decision, prompt, pin: pinned, now: now(), used: usedApprovals });
         if (why !== null) {
           log(`permission answer refused for ${prompt.sessionId}/${prompt.requestId}: ${why}`);
           throw new HttpError(403, `refused: ${why}`);
@@ -705,6 +732,8 @@ function startTap({ desktop, file = configPath(), log = (line) => console.log(`[
     log(`dispatcher secret not created: ${error.message}; dispatcher calls are scoped like the CEO's`);
   }
   const dispatcherSecret = () => (secretFile ? readDispatcherSecret(secretFile) : null);
+  if (config.approvalKeyFile !== undefined) log('config key approvalKeyFile is ignored: the approval key is compiled into the bridge');
+  if (permissions.compiledPin() === null) log('no approval key compiled in (approval-pin.js): every permission answer is refused');
   const server = http.createServer(createHandler({ desktop, getConfig, log, fetchImpl, outbox, dispatcherSecret }));
   server.on('error', (error) => log(`server error: ${error.message}`));
   if (typeof desktop.turnStates === 'function') {

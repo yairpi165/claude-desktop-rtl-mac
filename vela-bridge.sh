@@ -13,7 +13,7 @@
 
 VELA_BRIDGE="${VELA_BRIDGE-1}"
 VELA_BRIDGE_MARKER="vela bridge loader (local patch)"
-VELA_BRIDGE_FILES="boot.js tap.js desktop.js paths.js inbound.js permissions.js"
+VELA_BRIDGE_FILES="boot.js tap.js desktop.js paths.js inbound.js permissions.js approval-pin.js"
 
 # apply_vela_bridge <.vite/build dir>
 apply_vela_bridge() {
@@ -23,6 +23,11 @@ apply_vela_bridge() {
     node "$SCRIPT_DIR/vela-bridge/verify-build.js" "$build_dir" || { echo "  [X] Vela bridge: build check failed — aborting (no broken app produced)" >&2; exit 1; }
     mkdir -p "$build_dir/vela-bridge"
     for f in $VELA_BRIDGE_FILES; do cp "$SCRIPT_DIR/vela-bridge/$f" "$build_dir/vela-bridge/$f"; done
+    # The approval key is compiled in (approval-pin.js). Refuse to install a pin that is inconsistent, or that
+    # differs from the key the vela-oss gate pins (null there = no key: approval-pin.js must say null too).
+    node -e 'const P=require(process.argv[1]);const c=require(process.argv[2]);if(c.fingerprint!==null&&!P.compiledPin())process.exit(3);let g;try{g=JSON.parse(require("fs").readFileSync(process.argv[3],"utf8"))}catch{process.exit(0)}const want=g&&typeof g==="object"?g.fingerprint??null:null;process.exit(want===c.fingerprint?0:4)' \
+        "$build_dir/vela-bridge/permissions.js" "$build_dir/vela-bridge/approval-pin.js" "${VELA_GATE_DIR:-$HOME/Documents/GitHub/vela-oss-gate}/tooling/scripts/approvalKey.json" \
+        || { echo "  [X] Vela bridge: vela-bridge/approval-pin.js is inconsistent or differs from the gate's tooling/scripts/approvalKey.json; commit the same key (or null) to both, then reinstall" >&2; exit 1; }
     target=$(grep -lF 'exports.claudeCodeSessionManager=' "$build_dir"/index.chunk-*.js | head -1)
     if ! grep -qF "$VELA_BRIDGE_MARKER" "$target"; then
         printf '\n;try{require("./vela-bridge/boot.js")(__dirname)}catch(e){console.error("[vela-bridge]",e)}/*%s*/\n' "$VELA_BRIDGE_MARKER" >> "$target"

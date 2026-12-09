@@ -20,25 +20,28 @@ const fingerprint = P.sha256Hex(Buffer.from(spki, 'base64'));
 
 const PROMPT = { sessionId: 'local_a', title: 'Builder', requestId: 'perm-1', toolName: 'Bash', input: { command: 'pnpm test', description: 'run tests' } };
 
-function signed({ prompt = PROMPT, decision = 'approve', version = P.PROMPT_PAYLOAD, createdAt = NOW - 1000, expiresAt = NOW - 1000 + 900_000, ts = NOW - 500, requestId = crypto.randomUUID(), key = privateKey, digest } = {}) {
+function signed({ prompt = PROMPT, decision = 'approve', version = P.PROMPT_PAYLOAD, createdAt = NOW - 1000, expiresAt = NOW - 1000 + 900_000, ts = NOW - 500, requestId = crypto.randomUUID(), key = privateKey, digest, keyFingerprint = fingerprint } = {}) {
   const payload = [version, `session:${prompt.sessionId}`, `request:${prompt.requestId}`, `tool:${prompt.toolName}`, `prompt-sha256:${digest ?? P.promptDigest(prompt)}`, 'input:{}'].join('\n');
   const title = 'אישור הרשאה';
   const text = 'סשן מבקש הרשאה';
-  const message = P.canonicalMessage({ requestId, keyFingerprint: fingerprint, decision, payloadSha256: P.sha256Hex(payload), textSha256: P.sha256Hex(`${title}\n${text}`), createdAt, expiresAt, ts });
+  const message = P.canonicalMessage({ requestId, keyFingerprint, decision, payloadSha256: P.sha256Hex(payload), textSha256: P.sha256Hex(`${title}\n${text}`), createdAt, expiresAt, ts });
   const signature = crypto.sign('sha256', message, { key, dsaEncoding: 'der' }).toString('base64');
-  return { requestId, title, text, payload, createdAt, expiresAt, decision: { decision, ts, keyFingerprint: fingerprint, signature } };
+  return { requestId, title, text, payload, createdAt, expiresAt, decision: { decision, ts, keyFingerprint, signature } };
 }
 
-async function withTap(fn, { prompts = [PROMPT], pin = { spki, fingerprint } } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'perm-'));
-  const pinFile = path.join(dir, 'approvalKey.json');
-  fs.writeFileSync(pinFile, JSON.stringify(pin));
+const COMPANY = { sessions: [
+  { id: 'hermes:oss-ceo', kind: 'ceo', state: 'open' },
+  { id: 'local_a', kind: 'worker', parentId: 'hermes:oss-ceo', state: 'open' },
+  { id: 'local_lab', kind: 'worker', parentId: 'hermes:vela-lab', state: 'open' },
+] };
+
+async function withTap(fn, { prompts = [PROMPT], pin = { spki, fingerprint }, readRegistry = () => COMPANY, config = { token: TOKEN }, defaultPin = false } = {}) {
   const answered = [];
   const desktop = {
     pendingPermissions: async () => prompts.filter((p) => !answered.some((a) => a.requestId === p.requestId)),
     respondPermission: async (requestId, decision) => answered.push({ requestId, decision }),
   };
-  const server = http.createServer(createHandler({ desktop, getConfig: () => ({ token: TOKEN }), dispatcherSecret: () => SECRET, pinFile, now: () => NOW }));
+  const server = http.createServer(createHandler({ desktop, getConfig: () => config, dispatcherSecret: () => SECRET, ...(defaultPin ? {} : { pin }), readRegistry, now: () => NOW }));
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const call = async (method, route, body, headers = DISPATCHER) => {
     const response = await fetch(`http://127.0.0.1:${server.address().port}${route}`, { method, headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json', ...headers }, ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -48,7 +51,6 @@ async function withTap(fn, { prompts = [PROMPT], pin = { spki, fingerprint } } =
     await fn({ call, answered });
   } finally {
     server.close();
-    fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -112,4 +114,101 @@ test('no pin or an inconsistent pin refuses every answer', async () => {
     },
     { pin: { spki, fingerprint: '0'.repeat(64) } },
   );
+});
+
+test('the compiled pin is consistent and is the one a handler uses by default', async () => {
+  const compiled = P.compiledPin();
+  assert.ok(compiled, 'approval-pin.js holds a consistent spki + fingerprint');
+  assert.deepEqual(compiled, { ...require('../approval-pin.js') });
+  await withTap(
+    async ({ call, answered }) => {
+      const answer = await call('POST', '/v1/permissions/respond', respond(signed()));
+      assert.equal(answer.status, 403);
+      assert.match(answer.body.error, /not the pinned one/);
+      assert.deepEqual(answered, []);
+    },
+    { defaultPin: true },
+  );
+  assert.equal(P.checkPin({ spki: compiled.spki, fingerprint: '0'.repeat(64) }), null);
+  assert.equal(P.checkPin(null), null);
+});
+
+test('a config key naming another key file is ignored', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'perm-'));
+  const other = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const otherSpki = other.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+  const file = path.join(dir, 'approvalKey.json');
+  fs.writeFileSync(file, JSON.stringify({ spki: otherSpki, fingerprint: P.sha256Hex(Buffer.from(otherSpki, 'base64')) }));
+  try {
+    // The tap's own pin (the test key) still decides; the config's file is never read.
+    await withTap(
+      async ({ call, answered }) => {
+        const otherPrint = P.sha256Hex(Buffer.from(otherSpki, 'base64'));
+        assert.equal((await call('POST', '/v1/permissions/respond', respond(signed({ key: other.privateKey, keyFingerprint: otherPrint })))).status, 403);
+        assert.equal((await call('POST', '/v1/permissions/respond', respond(signed()))).status, 200);
+        assert.deepEqual(answered, [{ requestId: 'perm-1', decision: 'allow' }]);
+      },
+      { config: { token: TOKEN, approvalKeyFile: file } },
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('only prompts of the company CEO lineage are listed and answered', async () => {
+  const outside = { ...PROMPT, sessionId: 'local_other', requestId: 'perm-9' };
+  const lab = { ...PROMPT, sessionId: 'local_lab', requestId: 'perm-8' };
+  await withTap(
+    async ({ call, answered }) => {
+      assert.deepEqual((await call('GET', '/v1/permissions')).body.prompts, [PROMPT]);
+      for (const prompt of [outside, lab]) {
+        const answer = await call('POST', '/v1/permissions/respond', respond(signed({ prompt }), 'allow', prompt));
+        assert.equal(answer.status, 404, prompt.sessionId);
+        assert.match(answer.body.error, /no longer open/);
+      }
+      assert.deepEqual(answered, []);
+    },
+    { prompts: [PROMPT, outside, lab] },
+  );
+});
+
+test('the config cannot widen the lineage (callerId, registryFile)', async () => {
+  const seen = [];
+  await withTap(
+    async ({ call }) => {
+      assert.deepEqual((await call('GET', '/v1/permissions')).body.prompts, [PROMPT]);
+      assert.ok(seen.length > 0);
+      assert.ok(seen.every((file) => file.endsWith(path.join('.vela', 'registry.json'))), seen.join());
+    },
+    {
+      config: { token: TOKEN, ceo: { callerId: 'hermes:vela-lab', registryFile: '/tmp/fake-registry.json' } },
+      prompts: [PROMPT, { ...PROMPT, sessionId: 'local_lab', requestId: 'perm-8' }],
+      readRegistry: (file) => { seen.push(file); return COMPANY; },
+    },
+  );
+});
+
+test('an unreadable registry lists nothing and answers nothing', async () => {
+  await withTap(
+    async ({ call, answered }) => {
+      assert.deepEqual((await call('GET', '/v1/permissions')).body.prompts, []);
+      assert.equal((await call('POST', '/v1/permissions/respond', respond(signed()))).status, 404);
+      assert.deepEqual(answered, []);
+    },
+    { readRegistry: () => { throw new Error('ENOENT'); } },
+  );
+});
+
+test('startTap logs that a config approvalKeyFile is ignored', async () => {
+  const { startTap } = require('../tap.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'perm-'));
+  const file = path.join(dir, 'vela-bridge.json');
+  fs.writeFileSync(file, JSON.stringify({ port: 0, approvalKeyFile: '/tmp/x.json' }), { mode: 0o600 });
+  const lines = [];
+  const server = startTap({ desktop: {}, file, log: (line) => lines.push(line), stateDir: dir });
+  await new Promise((resolve) => server.once('listening', resolve));
+  server.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.ok(lines.some((line) => /approvalKeyFile is ignored/.test(line)), lines.join('\n'));
+  assert.ok(!lines.some((line) => /no approval key compiled in/.test(line)));
 });

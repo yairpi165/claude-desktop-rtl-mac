@@ -3,15 +3,14 @@
 // `tooling/scripts/permissionRelay.ts`). The relay lists open prompts and, after Yair signs a card in
 // Vela, asks the tap to answer ONE prompt. The tap does not trust the relay: an answer is refused unless
 //   - the caller is the dispatcher (its 0600 secret), AND
+//   - the prompt's session is in the company CEO's registry lineage (`COMPANY_CEO_ID`, compiled; tap.js), AND
 //   - Yair's signature (owner approval contract v1, ECDSA P-256 / SHA-256, DER) verifies with the pinned
-//     key (`approvalKey.json` in the vela-oss gate worktree, fingerprint recomputed), AND
+//     key compiled into this build (`approval-pin.js`, fingerprint recomputed; no config key or outside
+//     file can replace it), AND
 //   - the signed payload names this session and prompt and carries the SHA-256 of the LIVE prompt
 //     (session, prompt id, tool, exact input), so a signature never answers another prompt or a changed one.
 // "allow" answers once (never Desktop's "always"); a standing rule goes through a signed policy pull request.
 
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 const crypto = require('node:crypto');
 
 const MESSAGE_VERSION = 'vela-owner-approval/v1';
@@ -69,17 +68,24 @@ function verifySignature(spkiBase64, message, signatureBase64) {
   }
 }
 
-function defaultPinFile(env = process.env) {
-  return path.join(env.VELA_GATE_DIR || path.join(os.homedir(), 'Documents/GitHub/vela-oss-gate'), 'tooling/scripts/approvalKey.json');
-}
+/** The registry root whose lineage may have its prompts listed and answered (vela-oss `permissionRelay.ts` COMPANY_CEO_ID). */
+const COMPANY_CEO_ID = 'hermes:oss-ceo';
 
-/** The pinned key, or null while unset/unreadable/inconsistent (then every answer is refused). */
-function readPin(file) {
+/** A pin `{ spki, fingerprint }` when it is consistent (fingerprint = SHA-256 of the SPKI), else null (every answer is refused). */
+function checkPin(raw) {
   try {
-    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (typeof raw.spki !== 'string' || typeof raw.fingerprint !== 'string') return null;
+    if (!raw || typeof raw.spki !== 'string' || typeof raw.fingerprint !== 'string') return null; // null = no key pinned
     if (sha256Hex(Buffer.from(raw.spki, 'base64')) !== raw.fingerprint) return null;
     return { spki: raw.spki, fingerprint: raw.fingerprint };
+  } catch {
+    return null;
+  }
+}
+
+/** The key compiled into this build (`approval-pin.js`), checked. */
+function compiledPin() {
+  try {
+    return checkPin(require('./approval-pin.js'));
   } catch {
     return null;
   }
@@ -127,4 +133,4 @@ function refusal({ approval, decision, prompt, pin, now, used }) {
   return null;
 }
 
-module.exports = { canonicalJson, promptDigest, canonicalMessage, verifySignature, readPin, defaultPinFile, refusal, sha256Hex, PROMPT_PAYLOAD, MAX_WINDOW_MS };
+module.exports = { canonicalJson, promptDigest, canonicalMessage, verifySignature, checkPin, compiledPin, refusal, COMPANY_CEO_ID, sha256Hex, PROMPT_PAYLOAD, MAX_WINDOW_MS };
