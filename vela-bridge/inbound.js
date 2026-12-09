@@ -122,17 +122,19 @@ function writePrivate(file, data) {
  * The outbox. `enqueue` stores a report (and returns at once); `flush` sends what is due. State lives in
  * `<stateDir>/vela-bridge-outbox.json`; dead letters in `<stateDir>/vela-bridge-dead-letter.jsonl`.
  * The outbox file also keeps `seen` (session id -> last turn activity handled) for the turn watcher, so a
- * turn that ended just before a restart is still reported after it.
+ * turn that ended just before a restart is still reported after it, and `relayed` (session id -> fingerprint
+ * of the last report relayed), so the same report is never relayed twice in a row, restarts included.
  */
 function createInboundOutbox({ getCeo, stateDir = DEFAULT_STATE_DIR, fetchImpl = fetch, now = () => Date.now(), log = () => {} }) {
   const file = path.join(stateDir, 'vela-bridge-outbox.json');
   const deadFile = path.join(stateDir, 'vela-bridge-dead-letter.jsonl');
   const alertFile = path.join(stateDir, 'logs', 'vela-bridge-alerts.log');
   const statusFile = path.join(stateDir, 'status', 'vela-bridge-inbound.json');
-  let state = { version: 1, items: [], seen: {} };
+  let state = { version: 1, items: [], seen: {}, relayed: {} };
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (raw && Array.isArray(raw.items)) state = { version: 1, items: raw.items, seen: raw.seen && typeof raw.seen === 'object' ? raw.seen : {} };
+    const map = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : {});
+    if (raw && Array.isArray(raw.items)) state = { version: 1, items: raw.items, seen: map(raw.seen), relayed: map(raw.relayed) };
   } catch (error) {
     if (error.code !== 'ENOENT') log(`inbound: outbox ${file} unreadable (${error.message}); starting empty, file kept as .bad`);
     if (error.code !== 'ENOENT') {
@@ -291,6 +293,13 @@ function createInboundOutbox({ getCeo, stateDir = DEFAULT_STATE_DIR, fetchImpl =
     setSeen(id, activity) {
       if (state.seen[id] === activity) return;
       state.seen[id] = activity;
+      seenDirty = true;
+    },
+    relayed: () => state.relayed,
+    /** Records the fingerprint of the report last relayed for a session; written by `saveSeen`. */
+    setRelayed(id, fingerprint) {
+      if (state.relayed[id] === fingerprint) return;
+      state.relayed[id] = fingerprint;
       seenDirty = true;
     },
     saveSeen() {

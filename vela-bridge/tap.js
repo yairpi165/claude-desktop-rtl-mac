@@ -553,7 +553,10 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
  * title starts with it. A turn end = the session is idle and its last activity differs from the last one handled
  * (seeded when the session is first seen, unless it is idle with activity after the previous successful read:
  * a new session whose first turn ended between two reads), so short turns between ticks and queued follow-ups are not
- * missed. The report is the session's last turn report (transcript). A failed post is retried on the
+ * missed. The report is the session's last turn report (transcript). Desktop also moves the activity of an idle
+ * session without a new turn, and the transcript's last report is then the old one: a report equal to the last
+ * one relayed for that session is not relayed again, and the request id is session + report fingerprint, so a
+ * retry or a restart can never turn one report into two. A failed post is retried on the
  * next ticks (3 tries) with the same request id. Nothing is read while no CEO channel is configured,
  * and a failing Desktop read backs off for a minute.
  */
@@ -568,6 +571,12 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
   const markHandled = (id, activity) => {
     handled.set(id, activity);
     if (outbox) outbox.setSeen(id, activity);
+  };
+  // session id -> fingerprint of the last report relayed (persisted with the outbox)
+  const relayed = new Map(outbox && typeof outbox.relayed === 'function' ? Object.entries(outbox.relayed()) : []);
+  const markRelayed = (id, fingerprint) => {
+    relayed.set(id, fingerprint);
+    if (outbox && typeof outbox.setRelayed === 'function') outbox.setRelayed(id, fingerprint);
   };
   const pending = new Map(); // request id -> {payload, tries}
   let skip = 0;
@@ -646,7 +655,13 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
       markHandled(s.id, activity);
       if (s.state === 'archived' || s.lineageParentId || !s.title.startsWith(prefix) || !inLineage(s.id)) continue;
       const report = (await desktop.turnReport(s.id).catch(() => null)) || (s.lastTurnStopped ? '(turn stopped, no report)' : '(turn ended, no report)');
-      const id = crypto.createHash('sha256').update(`${s.id}:${activity}`).digest('hex').slice(0, 32);
+      const fingerprint = crypto.createHash('sha256').update(report).digest('hex').slice(0, 32);
+      if (relayed.get(s.id) === fingerprint) {
+        log(`turn end of ${s.id}: same report as the last one relayed, not sent again`);
+        continue;
+      }
+      markRelayed(s.id, fingerprint);
+      const id = crypto.createHash('sha256').update(`${s.id}:${fingerprint}`).digest('hex').slice(0, 32);
       if (inbound) {
         if (outbox.enqueue({ key: id, source: s.title, text: report })) log(`turn end of ${s.id} queued for the CEO`);
         continue;

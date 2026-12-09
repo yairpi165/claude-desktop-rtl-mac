@@ -148,7 +148,8 @@ test('turn watcher: a top-level session in the CEO lineage that ends a turn send
   await once(hook, 'listening');
   const row = (id, title, lineageParentId, activity, running = false) => ({ id, title, state: running ? 'running' : 'idle', lineageParentId, running, activity, lastTurnStopped: false });
   let now = [row(LEAD, 'Vela OSS Core lead 1', null, 1), row(WORKER, 'Vela OSS Core dev 1', LEAD, 1), row(CHILD, 'Notes', null, 1)];
-  const desktop = { turnStates: async () => now, turnReport: async (id) => (id === LEAD ? 'PR 48 open, CI green' : 'other') };
+  let leadReport = 'PR 48 open, CI green';
+  const desktop = { turnStates: async () => now, turnReport: async (id) => (id === LEAD ? leadReport : 'other') };
   const config = { ceo: { url: `http://127.0.0.1:${hook.address().port}/p/vela-lab/webhooks/vela-ceo`, secret: 's', callerId: 'hermes:vela-lab' } };
   const registry = { version: 1, sessions: [{ id: 'hermes:vela-lab', kind: 'ceo', parentId: '', state: 'open' }, { id: LEAD, kind: 'permanent', parentId: 'hermes:vela-lab', state: 'open' }, { id: WORKER, kind: 'worker', parentId: LEAD, state: 'open' }] };
   const watcher = createTurnWatcher({ desktop, getConfig: () => config, readRegistry: () => registry });
@@ -165,12 +166,18 @@ test('turn watcher: a top-level session in the CEO lineage that ends a turn send
   assert.equal(received[0].body.text, 'PR 48 open, CI green');
   assert.equal(received[0].body.kind, 'turn_end');
   assert.match(received[0].id, /^[0-9a-f]{32}$/);
+  leadReport = 'PR 48 merged';
   now = [row(LEAD, 'Vela OSS Core lead 1', null, 3, true)];
   await watcher.tick(); // running with a queued follow-up: not yet
   now = [row(LEAD, 'Vela OSS Core lead 1', null, 3)];
   await watcher.tick(); // idle now, activity 3 not handled yet: settling
   await watcher.tick(); // still idle with activity 3: sent
   assert.equal(received.length, 2);
+  assert.equal(received[1].body.text, 'PR 48 merged');
+  now = [row(LEAD, 'Vela OSS Core lead 1', null, 4)];
+  await watcher.tick(); // the activity moved again with no new report
+  await watcher.tick();
+  assert.equal(received.length, 2, 'the same report is not relayed twice in a row');
   hook.close();
 });
 
