@@ -36,7 +36,7 @@ apply_vela_bridge() {
     # there yet only warns; a contributor sets VELA_GATE_DIR before the install.
     node "$SCRIPT_DIR/vela-bridge/write-install-paths.js" "$build_dir/vela-bridge/install-paths.js" \
         || { echo "  [X] Vela bridge: could not write install-paths.js" >&2; exit 1; }
-    target=$(grep -lF 'exports.claudeCodeSessionManager='"$build_dir"/index.chunk-*.js | head -1)
+    target=$(grep -lF 'exports.claudeCodeSessionManager=' "$build_dir"/index.chunk-*.js | head -1)
     if ! grep -qF "$VELA_BRIDGE_MARKER" "$target"; then
         printf '\n;try{require("./vela-bridge/boot.js")(__dirname)}catch(e){console.error("[vela-bridge]",e)}/*%s*/\n' "$VELA_BRIDGE_MARKER" >> "$target"
     fi
