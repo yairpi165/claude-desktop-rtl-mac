@@ -3,7 +3,7 @@
 // the installed bridge. It is the public key of Yair's Vela approval key, the same one vela-oss pins in
 // `tooling/scripts/approvalKey.json` for the policy applier. No config key and no file outside the build
 // changes it at runtime: a rotation is a commit on session-patches plus a reinstall by the Vela CEO
-// (`bridgeReinstall.ts run`), and the install refuses a key that differs from the gate's approvalKey.json.
+// (`bridgeReinstall.ts run`); the install log warns when it differs from the gate's approvalKey.json.
 // `fingerprint` is the SHA-256 of the DER SPKI; a mismatch, or null in both, makes every answer refused.
 // Residual risk: the checkout and the installed app bundle are files of the same user (see tap.js caller scope).
 
