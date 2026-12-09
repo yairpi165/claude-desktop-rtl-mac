@@ -604,14 +604,19 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
   };
 }
 
-/** How far before a turn end's activity time the repo hook's stop may be stamped and still count for that turn. */
-const SPOOLED_MARGIN_MS = 30000;
+/** A repo stamp older than this before a turn end's activity never counts for that turn. */
+const SPOOLED_MAX_AGE_MS = 5 * 60 * 1000;
+
+/** The vela-oss report fingerprint (`textFingerprint` in tooling/runtime/ceoReports.ts): sha256 of the whitespace-collapsed, trimmed text, 32 hex. */
+function reportFingerprint(text) {
+  return crypto.createHash('sha256').update(String(text).replace(/\s+/g, ' ').trim()).digest('hex').slice(0, 32);
+}
 
 /**
- * Newest report-on-stop stamp per Desktop session: `<statusDir>/*.json`, written by the vela-oss report-on-stop
- * hook on every stop (`desktop_session` = the `local_…` id, `at` = ISO time, `ceo_spooled: true` when the stop
- * spooled the turn's CEO report). The bridge only reads these files.
- * A missing folder or a bad file yields nothing for it: never throws.
+ * Newest spooled report per Desktop session: `<statusDir>/*.json`, written by the vela-oss report-on-stop hook on
+ * every stop (`desktop_session` = the `local_…` id, `at` = ISO time). Only a stop that spooled its CEO report
+ * carries `spooled` (the report key) and `spooled_text` (its fingerprint); files without them are ignored. The
+ * bridge only reads these files. A missing folder or a bad file yields nothing for it: never throws.
  */
 function readStopStamps(statusDir) {
   const stamps = new Map();
@@ -625,9 +630,9 @@ function readStopStamps(statusDir) {
     try {
       const raw = JSON.parse(fs.readFileSync(path.join(statusDir, name), 'utf8'));
       const at = raw && typeof raw.at === 'string' ? Date.parse(raw.at) : NaN;
-      // Only a stop that spooled its report (`ceo_spooled: true`) counts: a failed spool must still be relayed here.
-      if (!raw || raw.ceo_spooled !== true || typeof raw.desktop_session !== 'string' || !Number.isFinite(at)) continue;
-      if (!(stamps.get(raw.desktop_session) >= at)) stamps.set(raw.desktop_session, at);
+      if (!raw || typeof raw.desktop_session !== 'string' || typeof raw.spooled !== 'string' || typeof raw.spooled_text !== 'string' || !Number.isFinite(at)) continue;
+      const known = stamps.get(raw.desktop_session);
+      if (!known || known.at < at) stamps.set(raw.desktop_session, { at, fingerprint: raw.spooled_text, key: raw.spooled });
     } catch {
       // unreadable or half-written: no stamp from this file
     }
@@ -650,9 +655,9 @@ function readStopStamps(statusDir) {
  * and a failing Desktop read backs off for a minute.
  * A turn the vela-oss repo already sends is skipped (plan item 0a-10): its report-on-stop hook spools every turn's
  * last message of a Hermes CEO's direct report and the dispatcher sends each one under its own key, so a relay here
- * would be a second copy. The proof is the hook's status file for the session stamped no earlier than
- * SPOOLED_MARGIN_MS before the turn's activity; no stamp, or an older one (a session outside the repo, a broken
- * hook), relays as before.
+ * would be a second copy. The proof is the session's newest spooled stamp (`spooled_text`) equal to the fingerprint
+ * of the report about to be relayed, stamped at most SPOOLED_MAX_AGE_MS before the turn's activity. Anything else
+ * (no stamp, a failed spool, a session outside the repo, a turn the hook missed in a burst) relays as before.
  */
 function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fetch, readRegistry = readRegistryFile, outbox = null, now = Date.now, paths = compiledPaths(), statusDir = path.join(path.dirname(paths.registry), 'status') }) {
   // session id -> last activity handled; with the outbox it starts from the persisted map (restart safe)
@@ -710,11 +715,11 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
     lastReadAt = readAt;
     const prefix = typeof ceo.watchTitlePrefix === 'string' ? ceo.watchTitlePrefix : '';
     let stamps; // read once per tick, only when a confirmed turn end needs it
-    const spooledByRepo = (id, activity) => {
+    const spooledByRepo = (id, activity, report) => {
       if (stamps === undefined) stamps = readStopStamps(statusDir);
       const at = typeof activity === 'number' ? activity : Date.parse(activity);
       const stamp = stamps.get(id);
-      return Number.isFinite(at) && stamp !== undefined && stamp >= at - SPOOLED_MARGIN_MS;
+      return Number.isFinite(at) && stamp !== undefined && stamp.at >= at - SPOOLED_MAX_AGE_MS && stamp.fingerprint === reportFingerprint(report);
     };
     let lineage;
     const inLineage = (id) => {
@@ -755,11 +760,11 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
       settling.delete(s.id);
       markHandled(s.id, activity);
       if (s.state === 'archived' || s.lineageParentId || !s.title.startsWith(prefix) || !inLineage(s.id)) continue;
-      if (spooledByRepo(s.id, s.activity ?? s.lastActivityAt)) {
+      const report = (await desktop.turnReport(s.id).catch(() => null)) || (s.lastTurnStopped ? '(turn stopped, no report)' : '(turn ended, no report)');
+      if (spooledByRepo(s.id, s.activity ?? s.lastActivityAt, report)) {
         log(`turn end of ${s.id}: sent by the repo spool, not relayed`);
         continue;
       }
-      const report = (await desktop.turnReport(s.id).catch(() => null)) || (s.lastTurnStopped ? '(turn stopped, no report)' : '(turn ended, no report)');
       const fingerprint = crypto.createHash('sha256').update(report).digest('hex').slice(0, 32);
       if (relayed.get(s.id) === fingerprint) {
         log(`turn end of ${s.id}: same report as the last one relayed, not sent again`);
@@ -839,4 +844,4 @@ function startTap({ desktop, file = configPath(), log = (line) => console.log(`[
   return server;
 }
 
-module.exports = { startTap, createHandler, dispatcherSecretPath, createTurnWatcher, readStopStamps, SPOOLED_MARGIN_MS, ceoLineage, ceoPeers, loadConfig, runGate, postSigned, tokenMatches, ALLOWED_TOOLS, REFUSED_TOOLS };
+module.exports = { startTap, createHandler, dispatcherSecretPath, createTurnWatcher, readStopStamps, reportFingerprint, SPOOLED_MAX_AGE_MS, ceoLineage, ceoPeers, loadConfig, runGate, postSigned, tokenMatches, ALLOWED_TOOLS, REFUSED_TOOLS };
