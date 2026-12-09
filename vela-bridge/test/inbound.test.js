@@ -383,14 +383,14 @@ test('POST /v1/ceo with ceo.inbound: admitted when the route takes it, queued (2
 
 // Plan item 0a-10: the vela-oss report-on-stop hook spools every turn's report of a Hermes CEO's direct report;
 // the watcher skips a turn whose status file shows that hook ran for it, and relays every other turn as before.
-async function spoolCase({ stamp, statusFiles }) {
+async function spoolCase({ stamp, statusFiles, spooledFlag }) {
   const route = await fakeRoute();
   const { dir, tokenFile } = tmpState();
   const statusDir = path.join(dir, 'status');
   fs.mkdirSync(statusDir, { recursive: true });
   const T1 = Date.parse('2026-12-09T12:53:00.000Z');
   const T2 = Date.parse('2026-12-09T12:53:58.895Z');
-  if (stamp !== undefined) fs.writeFileSync(path.join(statusDir, 'a9e5c3a7.json'), JSON.stringify({ session: 'a9e5c3a7', desktop_session: LEAD, at: new Date(T2 + stamp).toISOString(), state: 'in progress' }));
+  if (stamp !== undefined) fs.writeFileSync(path.join(statusDir, 'a9e5c3a7.json'), JSON.stringify({ session: 'a9e5c3a7', desktop_session: LEAD, at: new Date(T2 + stamp).toISOString(), state: 'in progress', ...(spooledFlag === undefined ? { ceo_spooled: true } : spooledFlag) }));
   for (const [name, text] of statusFiles || []) fs.writeFileSync(path.join(statusDir, name), text);
   const ceo = { callerId: 'hermes:oss-ceo', inbound: { url: route.url, tokenFile, conversationId: CONV } };
   const registry = { version: 1, sessions: [{ id: 'hermes:oss-ceo', kind: 'ceo', parentId: '', state: 'open' }, { id: LEAD, kind: 'permanent', parentId: 'hermes:oss-ceo', state: 'open' }] };
@@ -456,4 +456,12 @@ test('turn watcher: a skipped turn stays handled across a restart (never relayed
   await w2.tick();
   assert.equal(route.requests.length, 0);
   route.server.close();
+});
+
+test('turn watcher: a fresh stamp whose spool failed (ceo_spooled false or missing) is relayed', async () => {
+  for (const spooledFlag of [{ ceo_spooled: false }, {}]) {
+    const { route } = await spoolCase({ stamp: 108, spooledFlag });
+    assert.equal(route.requests.length, 1, JSON.stringify(spooledFlag));
+    route.server.close();
+  }
 });

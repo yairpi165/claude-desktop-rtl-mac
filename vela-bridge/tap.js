@@ -609,7 +609,8 @@ const SPOOLED_MARGIN_MS = 30000;
 
 /**
  * Newest report-on-stop stamp per Desktop session: `<statusDir>/*.json`, written by the vela-oss report-on-stop
- * hook on every stop (`desktop_session` = the `local_…` id, `at` = ISO time). The bridge only reads these files.
+ * hook on every stop (`desktop_session` = the `local_…` id, `at` = ISO time, `ceo_spooled: true` when the stop
+ * spooled the turn's CEO report). The bridge only reads these files.
  * A missing folder or a bad file yields nothing for it: never throws.
  */
 function readStopStamps(statusDir) {
@@ -624,7 +625,8 @@ function readStopStamps(statusDir) {
     try {
       const raw = JSON.parse(fs.readFileSync(path.join(statusDir, name), 'utf8'));
       const at = raw && typeof raw.at === 'string' ? Date.parse(raw.at) : NaN;
-      if (!raw || typeof raw.desktop_session !== 'string' || !Number.isFinite(at)) continue;
+      // Only a stop that spooled its report (`ceo_spooled: true`) counts: a failed spool must still be relayed here.
+      if (!raw || raw.ceo_spooled !== true || typeof raw.desktop_session !== 'string' || !Number.isFinite(at)) continue;
       if (!(stamps.get(raw.desktop_session) >= at)) stamps.set(raw.desktop_session, at);
     } catch {
       // unreadable or half-written: no stamp from this file
