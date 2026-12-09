@@ -32,8 +32,9 @@
 // Auth: `Authorization: Bearer <token>`; port and token live in
 // ~/Library/Application Support/Claude/vela-bridge.json (mode 0600, created on first start).
 // Deleting or clearing sessions is never offered (it stays with the person at the keyboard).
-// start_session passes the launcher gate (config `gate`) first, with the same hook JSON a Claude
-// Code PreToolUse/PostToolUse hook gets, plus `vela_caller_id`.
+// start_session passes the launcher gate first (the command and the registry path are compiled into the
+// installed build, install-paths.js; config keys `gate` and `ceo.registryFile` are ignored), with the same
+// hook JSON a Claude Code PreToolUse/PostToolUse hook gets, plus `vela_caller_id`.
 
 const http = require('node:http');
 const crypto = require('node:crypto');
@@ -69,8 +70,17 @@ const GATED_BEFORE = new Set(['start_session', 'set_session_title', 'unarchive_s
 const GATED_AFTER = new Set(['start_session', 'archive_session', 'unarchive_session', 'detach_session']);
 const SESSION_ID = /local_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
 const REPORT_MAX = 1500;
-/** The launcher registry (Vela OSS state folder); `ceo.registryFile` overrides it. */
-const DEFAULT_REGISTRY = path.join(require('node:os').homedir(), '.vela', 'registry.json');
+/**
+ * The gate command and the launcher registry come from values compiled into the installed build
+ * (`install-paths.js`, see paths.js), never from the live config.
+ */
+/** The compiled-in path keys a config still holds (gate, ceo.registryFile). */
+function ignoredPathKeys(config) {
+  const keys = [];
+  if (config && config.gate !== undefined) keys.push('gate');
+  if (config && config.ceo && config.ceo.registryFile !== undefined) keys.push('ceo.registryFile');
+  return keys;
+}
 
 /**
  * Session ids in the CEO's lineage: open launcher-registry entries whose parent chain reaches `callerId`
@@ -114,7 +124,7 @@ function readRegistryFile(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
-const { configPath } = require('./paths.js');
+const { configPath, compiledPaths } = require('./paths.js');
 
 /** Reads the config, creating it (port + random token, mode 0600) when missing. */
 function loadConfig(file = configPath()) {
@@ -278,7 +288,7 @@ function isDispatcher(headers, secret) {
   return headers['x-vela-caller'] === 'dispatcher' && typeof secret === 'string' && secret !== '' && tokenMatches(headers['x-vela-dispatcher-secret'], secret);
 }
 
-function scopeCheck(config, headers, readRegistry, dispatcherSecret) {
+function scopeCheck(config, headers, readRegistry, dispatcherSecret, registryFile) {
   const ceo = config.ceo || {};
   if (isDispatcher(headers, dispatcherSecret()) || typeof ceo.callerId !== 'string' || ceo.callerId === '') return () => {};
   let lineage;
@@ -287,7 +297,7 @@ function scopeCheck(config, headers, readRegistry, dispatcherSecret) {
     if (id === undefined || id === null) return;
     if (lineage === undefined) {
       try {
-        const registry = readRegistry(typeof ceo.registryFile === 'string' ? ceo.registryFile : DEFAULT_REGISTRY);
+        const registry = readRegistry(registryFile);
         lineage = ceoLineage(registry, ceo.callerId);
         peers = ceoPeers(registry, ceo.callerId);
       } catch (error) {
@@ -299,19 +309,21 @@ function scopeCheck(config, headers, readRegistry, dispatcherSecret) {
   };
 }
 
-function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, outbox = null, readRegistry = readRegistryFile, dispatcherSecret = () => null, pin = permissions.compiledPin(), now = Date.now }) {
+function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, outbox = null, readRegistry = readRegistryFile, dispatcherSecret = () => null, pin = permissions.compiledPin(), now = Date.now, paths = compiledPaths() }) {
+  /** The gate command of the installed build (null: no gate, tests only). */
+  const gateOf = () => (Array.isArray(paths.gate) && paths.gate.length > 0 ? paths.gate : null);
   /** Signed approvals already applied (the prompt id in the payload also makes each one single-use). */
   const usedApprovals = new Set();
   /** The pin is compiled into the build (approval-pin.js); the config cannot name another key file. */
   const pinned = permissions.checkPin(pin);
   /**
    * The sessions whose prompts may be listed and answered: the company CEO's lineage (compiled root, the
-   * default registry; `ceo.callerId` / `ceo.registryFile` do not widen it). Unreadable registry → none.
+   * compiled registry; `ceo.callerId` / `ceo.registryFile` do not widen it). Unreadable registry → none.
    */
   let registryError = null;
   const companyLineage = () => {
     try {
-      const lineage = ceoLineage(readRegistry(DEFAULT_REGISTRY), permissions.COMPANY_CEO_ID);
+      const lineage = ceoLineage(readRegistry(paths.registry), permissions.COMPANY_CEO_ID);
       if (registryError !== null) log('permission prompts: launcher registry readable again');
       registryError = null;
       return lineage;
@@ -327,8 +339,7 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
     if (!server) throw new HttpError(400, `unknown or not allowed tool "${tool}"`);
     if (typeof as !== 'string' || !(await desktop.sessionExists(as))) throw new HttpError(404, `session "${as}" (as) not found`);
     let input = args && typeof args === 'object' ? args : {};
-    const config = getConfig();
-    const gate = Array.isArray(config.gate) && config.gate.length > 0 ? config.gate : null;
+    const gate = gateOf();
     const toolName = `mcp__${server}__${tool}`;
     const hook = (event, extra) => runGate(gate, { hook_event_name: event, tool_name: toolName, tool_input: input, vela_caller_id: as, ...extra });
     if (gate && GATED_BEFORE.has(tool)) {
@@ -349,8 +360,7 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
   }
 
   async function gateAfter(as, toolName, input, text) {
-    const config = getConfig();
-    const gate = Array.isArray(config.gate) && config.gate.length > 0 ? config.gate : null;
+    const gate = gateOf();
     if (!gate) return;
     runGate(gate, { hook_event_name: 'PostToolUse', tool_name: toolName, tool_input: input, tool_response: text, vela_caller_id: as }).catch((error) => log(`gate PostToolUse failed: ${error.message}`));
   }
@@ -401,8 +411,7 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
 
   /** The direct path: launcher gate as the CEO caller, the sidebar's own start, the launcher's title. */
   async function startDirect(body, callerId) {
-    const config = getConfig();
-    const gate = Array.isArray(config.gate) && config.gate.length > 0 ? config.gate : null;
+    const gate = gateOf();
     let input = { title: body.title, prompt: body.prompt, initiation: 'user_asked', ...(typeof body.cwd === 'string' ? { cwd: body.cwd } : {}) };
     const hook = (event, extra) => runGate(gate, { hook_event_name: event, tool_name: 'mcp__ccd_session__start_session', tool_input: input, vela_caller_id: callerId, ...extra });
     if (gate) {
@@ -519,7 +528,7 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
       if (request.method !== 'POST') throw new HttpError(404, 'not found');
       const body = await readBody(request);
       const caller = isDispatcher(request.headers, dispatcherSecret()) ? 'dispatcher' : 'bridge token';
-      const inScope = scopeCheck(config, request.headers, readRegistry, dispatcherSecret);
+      const inScope = scopeCheck(config, request.headers, readRegistry, dispatcherSecret, paths.registry);
       if (url.pathname === '/v1/tool' && !READ_ONLY_TOOLS.has(body.tool)) {
         inScope(body.as, `${body.tool} as`);
         if (body.args && typeof body.args === 'object') {
@@ -609,7 +618,7 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
  * next ticks (3 tries) with the same request id. Nothing is read while no CEO channel is configured,
  * and a failing Desktop read backs off for a minute.
  */
-function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fetch, readRegistry = readRegistryFile, outbox = null, now = Date.now }) {
+function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fetch, readRegistry = readRegistryFile, outbox = null, now = Date.now, paths = compiledPaths() }) {
   // session id -> last activity handled; with the outbox it starts from the persisted map (restart safe)
   const handled = new Map(outbox ? Object.entries(outbox.seen()) : []);
   // A session first seen idle whose last activity is after the previous successful read appeared and ended its
@@ -672,7 +681,7 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
           log('turn watcher: no ceo.callerId; turn ends are not relayed');
         } else {
           try {
-            lineage = ceoLineage(readRegistry(typeof ceo.registryFile === 'string' ? ceo.registryFile : DEFAULT_REGISTRY), ceo.callerId);
+            lineage = ceoLineage(readRegistry(paths.registry), ceo.callerId);
           } catch (error) {
             log(`turn watcher: launcher registry unreadable (${error.message}); turn ends are not relayed`);
           }
@@ -727,13 +736,23 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
 }
 
 /** Starts the server on 127.0.0.1 only. Returns the http.Server. */
-function startTap({ desktop, file = configPath(), log = (line) => console.log(`[vela-bridge] ${line}`), watchIntervalMs = 5000, stateDir, fetchImpl = fetch } = {}) {
+function startTap({ desktop, file = configPath(), log = (line) => console.log(`[vela-bridge] ${line}`), watchIntervalMs = 5000, stateDir, fetchImpl = fetch, paths = compiledPaths() } = {}) {
   let config = loadConfig(file);
   let loadedAt = Date.now();
+  // One line, once: a config that still names the gate or the registry (the values are not used).
+  let ignoredLogged = false;
+  const logIgnored = () => {
+    const keys = ignoredPathKeys(config);
+    if (ignoredLogged || keys.length === 0) return;
+    ignoredLogged = true;
+    log(`config key ${keys.join(', ')} ignored (compiled at install)`);
+  };
+  logIgnored();
   const getConfig = () => {
     if (Date.now() - loadedAt > 3000) {
       try {
         config = loadConfig(file);
+        logIgnored();
       } catch (error) {
         log(`config reload failed: ${error.message}`);
       }
@@ -756,10 +775,10 @@ function startTap({ desktop, file = configPath(), log = (line) => console.log(`[
   const dispatcherSecret = () => (secretFile ? readDispatcherSecret(secretFile) : null);
   if (config.approvalKeyFile !== undefined) log('config key approvalKeyFile is ignored: the approval key is compiled into the bridge');
   if (permissions.compiledPin() === null) log('no approval key compiled in (approval-pin.js): every permission answer is refused');
-  const server = http.createServer(createHandler({ desktop, getConfig, log, fetchImpl, outbox, dispatcherSecret }));
+  const server = http.createServer(createHandler({ desktop, getConfig, log, fetchImpl, outbox, dispatcherSecret, paths }));
   server.on('error', (error) => log(`server error: ${error.message}`));
   if (typeof desktop.turnStates === 'function') {
-    const watcher = createTurnWatcher({ desktop, getConfig, log, fetchImpl, outbox });
+    const watcher = createTurnWatcher({ desktop, getConfig, log, fetchImpl, outbox, paths });
     let busy = false;
     const timer = setInterval(() => {
       if (busy) return;

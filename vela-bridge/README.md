@@ -2,7 +2,7 @@
 
 Lets the Vela CEO (a Hermes agent) and the Vela dispatcher drive Code-tab sessions in Claude-RTL, Yair's own window, with Desktop's own session tools. Added by `./patch.sh --install` after the session patches (`VELA_BRIDGE=0` skips it).
 
-- **Tap** (`tap.js`, started by `boot.js` from one line appended to the chunk that exports `claudeCodeSessionManager`): HTTP on `127.0.0.1:47840`, `Authorization: Bearer <token>`. Port, token, launcher gate and CEO webhook live in `~/Library/Application Support/Claude/vela-bridge.json` (mode 0600, created on first start, re-read every few seconds).
+- **Tap** (`tap.js`, started by `boot.js` from one line appended to the chunk that exports `claudeCodeSessionManager`): HTTP on `127.0.0.1:47840`, `Authorization: Bearer <token>`. Port, token and the CEO block (webhook / inbound, `callerId`, `watch*`; not the gate or the registry path, see below) live in `~/Library/Application Support/Claude/vela-bridge.json` (mode 0600, created on first start, re-read every few seconds).
 - **Desktop adapter** (`desktop.js`): finds the session manager and the `ccd_session` / `ccd_session_mgmt` tool servers at runtime by stable strings and runs tools through their own `handleToolCall`, acting as a given session. `start_session` as manager M therefore creates a real child of M: nested under M in the sidebar, M woken when it ends a turn.
 
 | Route | Does |
@@ -15,15 +15,16 @@ Lets the Vela CEO (a Hermes agent) and the Vela dispatcher drive Code-tab sessio
 | `POST /v1/reparent {session_id, to_session_id\|null}` | Desktop's "Nest under" (`manager.setDisplayParent`; null un-nests). Desktop refuses a side session that is not detached, itself, or a missing target; the bridge also refuses loops. CLI: `reparent --session <id> (--to <id> \| --top)` |
 | `POST /v1/section {session_ids, section_id}` | Desktop's "Move to section" (`ccd_sidebar` `move_sessions`). CLI: `section --session <id>[,<id>] --section <id>` |
 
-Turn-end watcher (every 5 s): when a top-level session in the CEO's lineage goes from running to idle (lineage = open entries of the launcher registry `~/.vela/registry.json`, or `ceo.registryFile`, whose parent chain reaches `ceo.callerId`; CEO entries never; nothing is relayed without `ceo.callerId` or a readable registry; an optional `ceo.watchTitlePrefix` narrows it further), its `lastTurnReport` (≤1500 chars) goes to `ceo.url` as `vela_desktop_message` with `from` = title and a stable `x-request-id` per turn (3 tries). `ceo.watch: false` turns it off. A display parent ("Nest under") is shown as the session's parent in `/v1/sessions`. An un-nest (`/v1/reparent` to null) is reported to the launcher with `ceo.callerId` as caller, so the session stays the CEO's direct report.
+Turn-end watcher (every 5 s): when a top-level session in the CEO's lineage goes from running to idle (lineage = open entries of the launcher registry `~/.vela/registry.json` (compiled in at install, see below), whose parent chain reaches `ceo.callerId`; CEO entries never; nothing is relayed without `ceo.callerId` or a readable registry; an optional `ceo.watchTitlePrefix` narrows it further), its `lastTurnReport` (≤1500 chars) goes to `ceo.url` as `vela_desktop_message` with `from` = title and a stable `x-request-id` per turn (3 tries). `ceo.watch: false` turns it off. A display parent ("Nest under") is shown as the session's parent in `/v1/sessions`. An un-nest (`/v1/reparent` to null) is reported to the launcher with `ceo.callerId` as caller, so the session stays the CEO's direct report.
 
-`start_session` first runs the `gate` command (the Vela launcher: `["node", ".../vela-oss/tooling/runtime/launcher.ts", "hook"]`) with the same JSON a Claude Code PreToolUse hook gets plus `vela_caller_id`; a deny is returned as 403 and nothing starts. After a start the gate gets the PostToolUse JSON with the result.
+`start_session` first runs the gate command (the Vela launcher: `[<node>, <gate dir>/tooling/runtime/launcher.ts, "hook"]`) with the same JSON a Claude Code PreToolUse hook gets plus `vela_caller_id`; a deny is returned as 403 and nothing starts. After a start the gate gets the PostToolUse JSON with the result.
+
+**Gate and registry are compiled in at install.** The install (`vela-bridge.sh`, from `patch.sh --install`) writes `vela-bridge/install-paths.js` into the build (`write-install-paths.js`): the absolute node path (`VELA_NODE`, default `~/.local/bin/node`), the vela-oss gate folder (`VELA_GATE_DIR`, default `~/Documents/GitHub/vela-oss-gate`) and the launcher registry (`$VELA_STATE_DIR/registry.json`, default `~/.vela/registry.json`), read from the environment at that moment. A contributor who works from another clone sets `VELA_GATE_DIR` (and `VELA_NODE`, `VELA_STATE_DIR` if needed) before `./patch.sh --install`, the same variables the vela-oss hooks read. A value that is not there yet (node or launcher missing) only warns; relative values are not used. The live config cannot change them: the config keys `gate` and `ceo.registryFile` are ignored (one log line, "ignored (compiled at install)"). A build without `install-paths.js` (an old install) uses the defaults above, never the config. To change them: set the variables and reinstall.
 
 ```json
 {
   "port": 47840,
   "token": "…generated…",
-  "gate": ["/opt/homebrew/bin/node", "/Users/yairpinchasi/Documents/GitHub/vela-oss/tooling/runtime/launcher.ts", "hook"],
   "ceo": { "url": "http://127.0.0.1:8644/p/<profile>/webhooks/vela-ceo", "secret": "<same as the Hermes route>" }
 }
 ```

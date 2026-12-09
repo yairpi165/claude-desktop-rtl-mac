@@ -8,6 +8,7 @@ const http = require('node:http');
 const { once } = require('node:events');
 const { startTap, createTurnWatcher, ceoLineage } = require('../tap.js');
 const { view } = require('../desktop.js');
+const { compiledPaths } = require('../paths.js');
 
 const STARTER = 'local_00000000-0000-4000-8000-000000000001';
 const LEAD = 'local_00000000-0000-4000-8000-000000000002';
@@ -39,8 +40,10 @@ function fakeDesktop(overrides = {}) {
 async function setup(desktop, extra = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vela-bridge-'));
   const file = path.join(dir, 'vela-bridge.json');
-  fs.writeFileSync(file, JSON.stringify({ port: 0, ...extra }));
-  const server = startTap({ desktop, file, log: () => {}, stateDir: path.dirname(file) });
+  // `extra.gate` stands for the gate command compiled into the build; the config cannot supply it.
+  const { gate = null, ...config } = extra;
+  fs.writeFileSync(file, JSON.stringify({ port: 0, ...config }));
+  const server = startTap({ desktop, file, log: () => {}, stateDir: path.dirname(file), paths: { ...compiledPaths(), gate } });
   await once(server, 'listening');
   const { token } = JSON.parse(fs.readFileSync(file, 'utf8'));
   const call = async (route, body) => {

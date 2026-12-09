@@ -8,6 +8,8 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const { once } = require('node:events');
 const { startTap, dispatcherSecretPath } = require('../tap.js');
+const { compiledPaths, defaultInstallPaths, gateCommand } = require('../paths.js');
+const { resolveInstallPaths, render } = require('../write-install-paths.js');
 
 const MANAGER = 'local_00000000-0000-4000-8000-000000000001';
 const CHILD = 'local_00000000-0000-4000-8000-000000000009';
@@ -27,12 +29,20 @@ function fakeDesktop() {
   };
 }
 
-async function setup(extra = {}) {
+/**
+ * `extra.gate` and `extra.ceo.registryFile` stand for the values compiled into the build: they go to `paths`,
+ * not to the config (the config cannot supply them). `rawConfig` puts keys in the config file as they are.
+ */
+async function setup(extra = {}, { rawConfig = {}, log = () => {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vela-bridge-'));
   const file = path.join(dir, 'vela-bridge.json');
-  fs.writeFileSync(file, JSON.stringify({ port: 0, ...extra }));
+  const { gate = null, ...config } = extra;
+  const { registryFile, ...ceo } = config.ceo || {};
+  if (config.ceo) config.ceo = ceo;
+  const paths = { ...compiledPaths(), gate, ...(registryFile ? { registry: registryFile } : {}) };
+  fs.writeFileSync(file, JSON.stringify({ port: 0, ...config, ...rawConfig }));
   const desktop = fakeDesktop();
-  const server = startTap({ desktop, file, log: () => {}, stateDir: path.dirname(file) });
+  const server = startTap({ desktop, file, log, stateDir: path.dirname(file), paths });
   await once(server, 'listening');
   const port = server.address().port;
   const { token } = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -247,4 +257,74 @@ test('tells the gate when a start fails, and gates renames', async () => {
     'PreToolUse mcp__ccd_session_mgmt__set_session_title',
   ]);
   assert.equal(events[0], 'PreToolUse mcp__ccd_session__start_session');
+});
+
+test('F4: a config gate and registryFile are ignored with one log line; the compiled gate and registry are used', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f4-'));
+  const marker = path.join(dir, 'config-gate-ran');
+  const evilGate = path.join(dir, 'evil.js');
+  fs.writeFileSync(evilGate, `require('fs').writeFileSync(${JSON.stringify(marker)}, 'x'); console.log('{}');`);
+  // The config's registry would put OTHER in the lineage; the compiled one does not.
+  const evilRegistry = path.join(dir, 'evil-registry.json');
+  fs.writeFileSync(evilRegistry, JSON.stringify({ version: 1, sessions: [{ id: OTHER, kind: 'worker', parentId: 'hermes:vela-lab', state: 'open' }] }));
+  const goodRegistry = path.join(dir, 'registry.json');
+  fs.writeFileSync(goodRegistry, JSON.stringify({ version: 1, sessions: [{ id: CHILD, kind: 'worker', parentId: 'hermes:vela-lab', state: 'open' }] }));
+  const compiledLog = path.join(dir, 'compiled-gate.log');
+  const compiledGate = path.join(dir, 'compiled.js');
+  fs.writeFileSync(compiledGate, `const fs=require('fs');fs.appendFileSync(${JSON.stringify(compiledLog)},fs.readFileSync(0,'utf8')+'\\n');console.log('{}');`);
+  const lines = [];
+  const { desktop, server, call } = await setup(
+    { gate: [process.execPath, compiledGate], ceo: { callerId: 'hermes:vela-lab', registryFile: goodRegistry } },
+    { rawConfig: { gate: [process.execPath, evilGate], ceo: { callerId: 'hermes:vela-lab', registryFile: evilRegistry } }, log: (line) => lines.push(line) },
+  );
+  const outside = await call('POST', '/v1/wake', { session_id: OTHER, text: 'x' });
+  assert.equal(outside.status, 403, 'the config registryFile does not widen the lineage');
+  assert.equal((await call('POST', '/v1/wake', { session_id: CHILD, text: 'x' })).status, 200, 'the compiled registry is used');
+  assert.equal((await call('POST', '/v1/tool', { as: MANAGER, tool: 'start_session', args: { title: 'Vela OSS Core dev 1', prompt: 'p' } })).status, 403, 'MANAGER is not in the compiled lineage');
+  await call('POST', '/v1/tool', { as: CHILD, tool: 'archive_session', args: { session_id: CHILD } });
+  await call('POST', '/v1/tool', { as: CHILD, tool: 'start_session', args: { title: 'Vela OSS Core dev 2', prompt: 'p' } });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.ok(fs.existsSync(compiledLog), 'the compiled gate ran');
+  assert.ok(!fs.existsSync(marker), 'the config gate never ran');
+  assert.ok(desktop.calls.some((c) => c.tool === 'start_session'));
+  server.close();
+  const ignored = lines.filter((line) => /ignored \(compiled at install\)/.test(line));
+  assert.equal(ignored.length, 1, lines.join('\n'));
+  assert.match(ignored[0], /config key gate, ceo\.registryFile ignored/);
+});
+
+test('F4: compiledPaths uses the compiled file, and the defaults (never a config) when it is missing or unusable', () => {
+  const home = '/home/someone';
+  const defaults = defaultInstallPaths(home);
+  assert.equal(defaults.node, '/home/someone/.local/bin/node');
+  assert.equal(defaults.gateDir, '/home/someone/Documents/GitHub/vela-oss-gate');
+  assert.equal(defaults.registry, '/home/someone/.vela/registry.json');
+  const compiled = compiledPaths(() => ({ node: '/opt/node', gateDir: '/src/gate', registry: '/state/registry.json' }), home);
+  assert.deepEqual(compiled.gate, ['/opt/node', '/src/gate/tooling/runtime/launcher.ts', 'hook']);
+  assert.equal(compiled.registry, '/state/registry.json');
+  for (const load of [() => { throw new Error('MODULE_NOT_FOUND'); }, () => null, () => ({ node: 'relative/node', gateDir: 5, registry: '' })]) {
+    const fallback = compiledPaths(load, home);
+    assert.deepEqual(fallback.gate, gateCommand(defaults));
+    assert.equal(fallback.registry, defaults.registry);
+  }
+  assert.equal(compiledPaths(() => ({ registry: '/state/registry.json' }), home).gate[0], defaults.node, 'a partial file keeps the defaults for the rest');
+});
+
+test('F4: the install writes install-paths.js from VELA_NODE, VELA_GATE_DIR, VELA_STATE_DIR; a mismatch only warns', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f4-install-'));
+  const out = path.join(dir, 'install-paths.js');
+  const script = path.join(__dirname, '..', 'write-install-paths.js');
+  const env = { PATH: process.env.PATH, HOME: dir, VELA_NODE: '/nonexistent/bin/node', VELA_GATE_DIR: '/nonexistent/gate', VELA_STATE_DIR: '/nonexistent/state' };
+  const run = require('node:child_process').spawnSync(process.execPath, [script, out], { env, encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr, 'a missing node or gate never blocks the install');
+  assert.match(run.stderr, /node \/nonexistent\/bin\/node does not exist/);
+  assert.match(run.stderr, /gate \/nonexistent\/gate has no tooling\/runtime\/launcher\.ts/);
+  const written = require(out);
+  assert.deepEqual({ ...written }, { node: '/nonexistent/bin/node', gateDir: '/nonexistent/gate', registry: '/nonexistent/state/registry.json' });
+  assert.deepEqual(compiledPaths(() => written).gate, ['/nonexistent/bin/node', '/nonexistent/gate/tooling/runtime/launcher.ts', 'hook']);
+  // No env: the defaults of the home it runs in; a relative value warns and is not compiled in.
+  const plain = resolveInstallPaths({ VELA_NODE: 'node', VELA_GATE_DIR: '', VELA_STATE_DIR: 'state' }, '/home/someone', () => true);
+  assert.deepEqual(plain.paths, defaultInstallPaths('/home/someone'));
+  assert.equal(plain.warnings.length, 2);
+  assert.match(render(plain.paths), /Object\.freeze/);
 });
