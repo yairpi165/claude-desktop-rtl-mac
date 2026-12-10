@@ -19,9 +19,11 @@
 #
 # Requirements: Node.js (for npx/asar) — see README for details
 # ============================================================================
-set -euo pipefail
+# -E: the ERR trap below also fires inside functions, so a failing command never ends the install silently.
+set -Eeuo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# BASH_SOURCE, not $0: the tests source this file (main does not run then).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PAYLOAD_FILE="$SCRIPT_DIR/rtl-payload.js"
 ICON_FILE="$SCRIPT_DIR/icon.icns"
 FONTS_DIR="$SCRIPT_DIR/fonts"
@@ -66,9 +68,20 @@ log()     { echo -e "  ${CYAN}[*]${NC} $1"; }
 success() { echo -e "  ${GREEN}[+]${NC} $1"; }
 warn()    { echo -e "  ${YELLOW}[!]${NC} $1"; }
 err()     { echo -e "  ${RED}[X]${NC} $1"; }
-step()    { echo -e "\n${BOLD}${CYAN}► $1${NC}"; }
+CURRENT_STEP="Starting"
+step()    { CURRENT_STEP="$1"; echo -e "\n${BOLD}${CYAN}► $1${NC}"; }
 
 die() { err "$1"; exit 1; }
+
+# A command that fails under set -e names the step, file, line and command on stderr before patch.sh exits
+# (2026-12-09: a broken grep ended --install with exit 1 and no word). Only the top shell reports, so a failed
+# command substitution or pipeline is reported once, by the command that holds it.
+on_error() {
+    local code="$1" line="$2" command="$3" file="${BASH_SOURCE[1]:-patch.sh}"
+    [ "$BASH_SUBSHELL" -eq 0 ] || return 0
+    echo -e "  ${RED}[X]${NC} patch.sh failed (exit $code) in step \"$CURRENT_STEP\" at $(basename "$file") line $line: $command" >&2
+}
+trap 'on_error "$?" "$LINENO" "$BASH_COMMAND"' ERR
 
 # ---------------------------------------------------------------------------
 # Cleanup
@@ -293,6 +306,7 @@ install_patch() {
     echo -e "${BOLD}${CYAN}=======================================================${NC}\n"
 
     # --- Preflight ---
+    CURRENT_STEP="Preflight"
     [ ! -d "$SOURCE_APP" ] && die "Claude.app not found at $SOURCE_APP. Is Claude Desktop installed?"
     [ ! -f "$PAYLOAD_FILE" ] && die "rtl-payload.js not found at $PAYLOAD_FILE. Re-clone the repository."
 
@@ -404,7 +418,9 @@ install_patch() {
     [ "$SKIPPED" -gt 0 ] && log "Skipped $SKIPPED already-patched file(s)."
 
     # --- Session patches ---
+    CURRENT_STEP="Session patches"
     apply_session_patches "$BUILD_DIR"
+    CURRENT_STEP="Vela bridge"
     apply_vela_bridge "$BUILD_DIR"
 
     # --- Repack ASAR ---
@@ -412,6 +428,7 @@ install_patch() {
     asar_cmd pack "$TMP_DIR/app" "$TMP_DIR/app.asar.new"
     cp "$TMP_DIR/app.asar.new" "$PATCHED_ASAR"
     success "Repacked."
+    CURRENT_STEP="Verifying the repacked app.asar"
     verify_session_patches "$PATCHED_ASAR"
     verify_vela_bridge "$PATCHED_ASAR"
     ensure_session_allow_rules
@@ -602,6 +619,7 @@ interactive_menu() {
 # ---------------------------------------------------------------------------
 # Parse args. --font NAME may appear before or after the action flag and
 # overrides RTL_FONT_FAMILY. Action flags are mutually exclusive.
+main() {
 ACTION=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -636,3 +654,7 @@ case "$ACTION" in
         fi
         interactive_menu ;;
 esac
+}
+
+# Sourced (the tests): define everything, run nothing.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi
