@@ -412,7 +412,9 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
   /** The direct path: launcher gate as the CEO caller, the sidebar's own start, the launcher's title. */
   async function startDirect(body, callerId) {
     const gate = gateOf();
-    let input = { title: body.title, prompt: body.prompt, initiation: 'user_asked', ...(typeof body.cwd === 'string' ? { cwd: body.cwd } : {}) };
+    // cwd, model and effort go to the gate too: the launcher refuses a start without a folder or a model (P1.5).
+    let input = { title: body.title, prompt: body.prompt, initiation: 'user_asked' };
+    for (const key of ['cwd', 'model', 'effort']) if (typeof body[key] === 'string') input[key] = body[key];
     const hook = (event, extra) => runGate(gate, { hook_event_name: event, tool_name: 'mcp__ccd_session__start_session', tool_input: input, vela_caller_id: callerId, ...extra });
     if (gate) {
       const verdict = await hook('PreToolUse', {});
@@ -422,7 +424,7 @@ function createHandler({ desktop, getConfig, log = () => {}, fetchImpl = fetch, 
     }
     let sessionId;
     try {
-      sessionId = await desktop.startTopLevel({ cwd: typeof body.cwd === 'string' ? body.cwd : '~', message: input.prompt, model: body.model, effort: body.effort });
+      sessionId = await desktop.startTopLevel({ cwd: typeof input.cwd === 'string' ? input.cwd : '~', message: input.prompt, model: input.model, effort: input.effort });
       await desktop.setTitle(sessionId, input.title);
     } catch (error) {
       if (gate) await hook('PostToolUseFailure', { error: error instanceof Error ? error.message : String(error) }).catch((e) => log(`gate PostToolUseFailure failed: ${e.message}`));

@@ -384,11 +384,11 @@ test('direct top-level start: launcher gate as the CEO caller, the sidebar start
   };
   desktop.setTitle = async (id, title) => desktop.calls.push({ setTitle: id, title });
   const { server, call } = await setup(desktop, { gate: [process.execPath, gate], ceo: { callerId: 'hermes:vela-ceo' } });
-  const ok = await call('/v1/start', { title: 'Vela OSS Core lead x', prompt: 'Lead Core.', cwd: '/repo/packages/core', section_id: SECTION, model: 'claude-opus-5-5' });
+  const ok = await call('/v1/start', { title: 'Vela OSS Core lead x', prompt: 'Lead Core.', cwd: '/repo/packages/core', section_id: SECTION, model: 'claude-opus-5-5', effort: 'medium' });
   assert.equal(ok.status, 200, JSON.stringify(ok.body));
   assert.equal(ok.body.path, 'direct');
   assert.equal(ok.body.session_id, CHILD);
-  assert.deepEqual(desktop.calls[0], { startTopLevel: { cwd: '/repo/packages/core', message: 'Lead Core. REPORT', model: 'claude-opus-5-5', effort: undefined } });
+  assert.deepEqual(desktop.calls[0], { startTopLevel: { cwd: '/repo/packages/core', message: 'Lead Core. REPORT', model: 'claude-opus-5-5', effort: 'medium' } });
   assert.deepEqual(desktop.calls[1], { setTitle: CHILD, title: 'Vela OSS Core lead 1' });
   assert.equal(desktop.calls[2].tool, 'move_sessions');
   const denied = await call('/v1/start', { title: 'Vela OSS Core lead 9', prompt: 'x' });
@@ -398,6 +398,10 @@ test('direct top-level start: launcher gate as the CEO caller, the sidebar start
   await new Promise((resolve) => setTimeout(resolve, 300));
   const events = fs.readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
   assert.ok(events.every((e) => e.vela_caller_id === 'hermes:vela-ceo' && e.tool_name === 'mcp__ccd_session__start_session'));
+  // The launcher judges the folder and the model (P1.5): the gate sees all three, as the --as and --via paths already send them.
+  const pre = events.find((e) => e.hook_event_name === 'PreToolUse' && e.tool_input.title === 'Vela OSS Core lead x');
+  assert.deepEqual([pre.tool_input.cwd, pre.tool_input.model, pre.tool_input.effort], ['/repo/packages/core', 'claude-opus-5-5', 'medium']);
+  assert.equal(events.find((e) => e.hook_event_name === 'PreToolUse' && e.tool_input.title === 'Vela OSS Core lead 9').tool_input.model, undefined, 'no model sent = none in the gate input');
   const post = events.find((e) => e.hook_event_name === 'PostToolUse');
   assert.match(post.tool_response, new RegExp(CHILD));
   server.close();

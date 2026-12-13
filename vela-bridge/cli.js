@@ -2,9 +2,11 @@
 'use strict';
 // vela-bridge CLI: talks to the tap in the running patched Claude Desktop.
 //   vela-bridge sessions
-//   vela-bridge start --as <manager id> --title "Vela OSS <role> <n>" --prompt "<brief>" [--cwd DIR] [--model ID] [--effort LEVEL]
-//   vela-bridge start --section <section id> --title … --prompt … [--via <starter id>] [--cwd --model --effort]
+//   vela-bridge start --as <manager id> --title "Vela OSS <role> <n>" --prompt "<brief>" --cwd DIR --model ID --effort LEVEL
+//   vela-bridge start --section <section id> --title … --prompt … [--via <starter id>] --cwd DIR --model ID --effort LEVEL
 //                     (no --as: a top-level session for the CEO, filed into the section)
+//                     --cwd, --model and --effort are required: no Desktop default (home folder, default model) is used
+//   vela-bridge sessions   (state, id, title, model, effort, folder, parent)
 //   vela-bridge reparent --session <id> --to <new parent id>   (or --top to un-nest)
 //   vela-bridge section  --session <id>[,<id>…] --section <section id>
 //   vela-bridge tool  --as <session id> --tool <name> --args '<json>'
@@ -41,11 +43,15 @@ async function main(argv) {
   switch (command) {
     case 'sessions': {
       const { sessions } = await call('GET', '/v1/sessions');
-      for (const s of sessions) console.log(`${s.state.padEnd(8)} ${s.id}  ${s.title}${s.parentId ? `  (parent ${s.parentId})` : ''}`);
+      for (const s of sessions) {
+        console.log(`${s.state.padEnd(8)} ${s.id}  ${s.title}  [${s.model || 'model ?'} ${s.effort || 'effort ?'} ${s.cwd || 'cwd ?'}]${s.parentId ? `  (parent ${s.parentId})` : ''}`);
+      }
       return 0;
     }
     case 'start': {
       if (!values.title || !values.prompt) throw new Error('start needs --title and --prompt, and --as (a child) or --section (top-level)');
+      const missing = ['cwd', 'model', 'effort'].filter((key) => !values[key]).map((key) => `--${key}`);
+      if (missing.length > 0) throw new Error(`start needs --cwd, --model and --effort (missing: ${missing.join(', ')}): the folder and the role's model and effort from org/teamMap.md; there is no default`);
       if (!values.as) {
         const body = { title: values.title, prompt: values.prompt };
         for (const key of ['cwd', 'model', 'effort', 'background', 'via']) if (values[key]) body[key] = values[key];
@@ -92,7 +98,7 @@ async function main(argv) {
       return 0;
     }
     default:
-      console.error('usage: vela-bridge sessions | start (--as <id> | --section <id> [--via <id>]) --title --prompt [--cwd --model --effort] | reparent --session (--to <id> | --top) | section --session <ids> --section <id> | tool --as --tool [--args] | wake --session --text | ceo [--from] --text');
+      console.error('usage: vela-bridge sessions | start (--as <id> | --section <id> [--via <id>]) --title --prompt --cwd --model --effort | reparent --session (--to <id> | --top) | section --session <ids> --section <id> | tool --as --tool [--args] | wake --session --text | ceo [--from] --text');
       return 2;
   }
 }
