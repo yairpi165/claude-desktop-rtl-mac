@@ -18,6 +18,11 @@
 //   24 h without a 200                      moved to the dead-letter file, with an alert
 // Alerts: one line per new problem in <state>/logs/vela-bridge-alerts.log and the current state in
 // <state>/status/vela-bridge-inbound.json (no desktop_session key, so the watchdog skips it).
+//
+// The outbox file has two writers: the running bridge and `vela-bridge outbox retire`. Both write it under
+// `<outbox>.lock` (O_EXCL lock file with the writer's pid; a dead pid or a 30 s old lock is stale), and the
+// bridge re-reads the file under that lock before every save and every send: an item it had on disk that is
+// gone from disk was retired, so it is dropped from memory and never sent or written back.
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -36,6 +41,90 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const DEAD = new Set([400, 409, 413, 422]);
 const HELD = new Set([401, 403, 404]);
+const LOCK_WAIT_MS = 5000;
+const LOCK_STALE_MS = 30 * 1000;
+const RETIRE_REASON = 'stale: retired by CEO before repair';
+const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$/;
+const SLEEP = new Int32Array(new SharedArrayBuffer(4));
+
+class OutboxLockError extends Error {}
+
+function lockIsStale(lockFile) {
+  try {
+    const pid = Number(fs.readFileSync(lockFile, 'utf8').trim());
+    if (Date.now() - fs.statSync(lockFile).mtimeMs > LOCK_STALE_MS) return true;
+    if (!Number.isInteger(pid) || pid <= 0) return false; // being written: give it the stale window
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (error) {
+      return error.code === 'ESRCH';
+    }
+  } catch {
+    return false; // gone already: the next try takes it
+  }
+}
+
+/** Runs `fn` holding `lockFile` (synchronous; waits up to `waitMs`, then throws OutboxLockError). */
+function withFileLock(lockFile, fn, waitMs = LOCK_WAIT_MS) {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    try {
+      const fd = fs.openSync(lockFile, 'wx', 0o600);
+      try {
+        fs.writeSync(fd, String(process.pid));
+      } finally {
+        fs.closeSync(fd);
+      }
+      break;
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+        continue;
+      }
+      if (error.code !== 'EEXIST') throw error;
+      if (lockIsStale(lockFile)) {
+        try {
+          fs.unlinkSync(lockFile);
+        } catch {
+          // someone else cleared it
+        }
+        continue;
+      }
+      if (Date.now() >= deadline) throw new OutboxLockError('the outbox is locked by another writer');
+      Atomics.wait(SLEEP, 0, 0, 20);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.unlinkSync(lockFile);
+    } catch {
+      // already gone
+    }
+  }
+}
+
+/** Parses the outbox file; null when it is missing or not an outbox (never throws). */
+function readOutboxFile(file) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return raw && Array.isArray(raw.items) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/** ISO-8601 with a date, a time and a zone (Z or +hh:mm) -> epoch ms; throws on anything else. */
+function parseCutoff(value) {
+  const ms = Date.parse(String(value));
+  if (!ISO_RE.test(String(value)) || Number.isNaN(ms)) throw new Error('--queued-before must be ISO-8601 with a time and a zone, e.g. 2026-12-16T09:00:00Z');
+  return ms;
+}
+
+/** Last 8 characters of a key: enough to tell items apart, never the report itself. */
+const keySuffix = (key) => String(key).slice(-8);
 
 class InboundConfigError extends Error {}
 
@@ -130,6 +219,7 @@ function createInboundOutbox({ getCeo, stateDir = DEFAULT_STATE_DIR, fetchImpl =
   const deadFile = path.join(stateDir, 'vela-bridge-dead-letter.jsonl');
   const alertFile = path.join(stateDir, 'logs', 'vela-bridge-alerts.log');
   const statusFile = path.join(stateDir, 'status', 'vela-bridge-inbound.json');
+  const lockFile = `${file}.lock`;
   let state = { version: 1, items: [], seen: {}, relayed: {} };
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -149,8 +239,50 @@ function createInboundOutbox({ getCeo, stateDir = DEFAULT_STATE_DIR, fetchImpl =
   let deadCount = 0;
   let running = null;
   let seenDirty = false;
+  let locked = 0; // depth: this outbox holds the lock
+  let onDisk = new Set(state.items.map((item) => item.key)); // keys of the last file read or written
 
-  const save = () => writePrivate(file, JSON.stringify(state, null, 2) + '\n');
+  /** Runs `fn` under the outbox lock. The bridge (`strict` false) writes without it after 5 s rather than lose a report. */
+  function locking(fn, strict = false) {
+    if (locked > 0) return fn();
+    const inner = () => {
+      locked += 1;
+      try {
+        return fn();
+      } finally {
+        locked -= 1;
+      }
+    };
+    try {
+      return withFileLock(lockFile, inner);
+    } catch (error) {
+      if (!(error instanceof OutboxLockError) || strict) throw error;
+      log('inbound: outbox lock not taken in 5 s; writing without it so no report is lost');
+      return inner();
+    }
+  }
+  /** Drops items another writer (outbox retire) took off the file since this outbox last read or wrote it. */
+  function reconcile() {
+    const disk = readOutboxFile(file);
+    if (!disk) return; // missing or unreadable: no information, keep everything
+    const current = new Set(disk.items.map((item) => item && item.key));
+    const gone = [...onDisk].filter((key) => !current.has(key));
+    if (gone.length > 0) {
+      const goneSet = new Set(gone);
+      state.items = state.items.filter((item) => !goneSet.has(item.key));
+      log(`inbound: ${gone.length} report(s) were retired by another writer; dropped here`);
+    }
+    onDisk = current;
+  }
+  const writeState = () => {
+    writePrivate(file, JSON.stringify(state, null, 2) + '\n');
+    onDisk = new Set(state.items.map((item) => item.key));
+  };
+  const save = () =>
+    locking(() => {
+      reconcile();
+      writeState();
+    });
   function writeStatus() {
     try {
       fs.mkdirSync(path.dirname(statusFile), { recursive: true });
@@ -213,6 +345,7 @@ function createInboundOutbox({ getCeo, stateDir = DEFAULT_STATE_DIR, fetchImpl =
   }
 
   async function flushOnce() {
+    locking(reconcile);
     const due = state.items.filter((item) => item.nextAt <= now());
     if (due.length === 0) return { sent: 0 };
     let target;
@@ -234,6 +367,8 @@ function createInboundOutbox({ getCeo, stateDir = DEFAULT_STATE_DIR, fetchImpl =
     let sent = 0;
     let problem = null;
     for (const item of due) {
+      locking(reconcile);
+      if (!state.items.includes(item)) continue; // retired while this flush ran
       let result;
       try {
         result = await sendOne(item, target, token);
@@ -284,9 +419,67 @@ function createInboundOutbox({ getCeo, stateDir = DEFAULT_STATE_DIR, fetchImpl =
     return running;
   }
 
+  /**
+   * `vela-bridge outbox retire`: every pending item queued before `queuedBefore` (epoch ms; equal is kept) goes
+   * to the dead-letter file through `deadLetter` (append first, then drop), under the outbox lock, from a fresh
+   * read of the file. Sends nothing. `dryRun` reads only. On an append failure the items already appended are
+   * saved as retired, the rest stay pending, and the error is thrown with `retired` / `pending` counts.
+   * Returns { matched, retired, pending, bySource, keys } (no report text).
+   */
+  function retire({ queuedBefore, dryRun = false }) {
+    if (!Number.isFinite(queuedBefore)) throw new Error('queuedBefore must be epoch ms');
+    const pick = (items) => items.filter((item) => Number(item.queuedAt) < queuedBefore);
+    const summary = (items, retired, pending) => {
+      const bySource = {};
+      for (const item of items) bySource[item.source] = (bySource[item.source] || 0) + 1;
+      return { matched: items.length, retired, pending, bySource, keys: items.map((item) => keySuffix(item.key)) };
+    };
+    if (dryRun) {
+      const disk = readOutboxFile(file) || { items: [] };
+      const items = pick(disk.items);
+      return summary(items, 0, disk.items.length);
+    }
+    return locking(() => {
+      const disk = readOutboxFile(file);
+      if (disk) {
+        const map = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : {});
+        state = { version: 1, items: disk.items, seen: map(disk.seen), relayed: map(disk.relayed) };
+        onDisk = new Set(state.items.map((item) => item.key));
+      }
+      const items = pick(state.items);
+      let retired = 0;
+      let failure = null;
+      for (const item of items) {
+        try {
+          deadLetter(item, RETIRE_REASON);
+          retired += 1;
+        } catch (error) {
+          failure = error;
+          break;
+        }
+      }
+      if (retired > 0) writeState();
+      try {
+        deadCount = fs.readFileSync(deadFile, 'utf8').split('\n').filter(Boolean).length;
+      } catch {
+        // no dead-letter file: deadCount stays as counted
+      }
+      if (retired > 0) raise(`${retired} report(s) queued before ${new Date(queuedBefore).toISOString()} retired to the dead-letter file (${RETIRE_REASON})`);
+      writeStatus();
+      const result = summary(items, retired, state.items.length);
+      if (failure) {
+        const error = new Error(`dead-letter append failed (${failure.code || 'error'}); ${retired} retired, ${state.items.length} still pending`);
+        Object.assign(error, result);
+        throw error;
+      }
+      return result;
+    }, true);
+  }
+
   return {
     enqueue,
     flush,
+    retire,
     pending: () => state.items.map((item) => ({ ...item })),
     seen: () => state.seen,
     /** Records a handled turn activity; `saveSeen` writes the changes (once per watcher tick). */
@@ -311,4 +504,4 @@ function createInboundOutbox({ getCeo, stateDir = DEFAULT_STATE_DIR, fetchImpl =
   };
 }
 
-module.exports = { createInboundOutbox, inboundTarget, inboundConfigured, sanitizeSource, truncateUtf8, readToken, InboundConfigError, GIVE_UP_MS, HELD_RETRY_MS };
+module.exports = { createInboundOutbox, inboundTarget, inboundConfigured, sanitizeSource, truncateUtf8, readToken, InboundConfigError, GIVE_UP_MS, HELD_RETRY_MS, parseCutoff, readOutboxFile, withFileLock, OutboxLockError, RETIRE_REASON };

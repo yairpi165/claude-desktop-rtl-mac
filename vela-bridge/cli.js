@@ -12,7 +12,14 @@
 //   vela-bridge tool  --as <session id> --tool <name> --args '<json>'
 //   vela-bridge wake  --session <id> --text "<message>"
 //   vela-bridge ceo   --from "<session title>" --text "<message>"      (message to the CEO in Vela)
+//   vela-bridge outbox retire --queued-before <ISO-8601> [--dry-run]
+//                     moves every pending CEO report queued before the cutoff (equal is kept) to the dead-letter
+//                     file; sends nothing. Works on the state dir directly ($VELA_STATE_DIR or ~/.vela) under the
+//                     outbox lock, so it is safe while a bridge that honours the lock runs. Prints counts, sources
+//                     and key suffixes only (never report text, tokens or paths).
 const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { parseArgs } = require('node:util');
 const { configPath } = require('./paths.js');
 
@@ -29,16 +36,49 @@ async function call(method, route, body) {
   return result;
 }
 
+function outbox(positionals, values) {
+  const { createInboundOutbox, parseCutoff, readOutboxFile } = require('./inbound.js');
+  if (positionals.length !== 1 || positionals[0] !== 'retire') throw new Error('usage: vela-bridge outbox retire --queued-before <ISO-8601> [--dry-run]');
+  if (!values['queued-before']) throw new Error('outbox retire needs --queued-before <ISO-8601>');
+  const cutoff = parseCutoff(values['queued-before']);
+  const stateDir = process.env.VELA_STATE_DIR && path.isAbsolute(process.env.VELA_STATE_DIR) ? process.env.VELA_STATE_DIR : path.join(os.homedir(), '.vela');
+  const file = path.join(stateDir, 'vela-bridge-outbox.json');
+  if (fs.existsSync(file) && !readOutboxFile(file)) throw new Error('the outbox file is not a valid outbox; nothing changed');
+  if (!fs.existsSync(file)) {
+    console.log('no outbox file: nothing pending, nothing retired');
+    return 0;
+  }
+  const refuse = () => {
+    throw new Error('outbox retire never sends');
+  };
+  const box = createInboundOutbox({ getCeo: () => ({}), stateDir, fetchImpl: refuse });
+  const dryRun = Boolean(values['dry-run']);
+  const print = (result) => {
+    const at = new Date(cutoff).toISOString();
+    console.log(dryRun ? `dry run: ${result.matched} report(s) queued before ${at} would be retired; ${result.pending} pending in all; nothing written` : `retired ${result.retired} of ${result.matched} report(s) queued before ${at} to the dead-letter file; ${result.pending} still pending`);
+    for (const [source, count] of Object.entries(result.bySource).sort()) console.log(`  ${count}  ${source}`);
+    if (result.keys.length > 0) console.log(`  keys (last 8 chars): ${result.keys.join(' ')}`);
+  };
+  try {
+    print(box.retire({ queuedBefore: cutoff, dryRun }));
+    return 0;
+  } catch (error) {
+    if (error.bySource) print(error);
+    throw new Error(`outbox retire stopped: ${error.message}`);
+  }
+}
+
 async function main(argv) {
   const [command, ...rest] = argv;
-  const { values } = parseArgs({
+  const { values, positionals = [] } = parseArgs({
     args: rest,
     options: {
       as: { type: 'string' }, tool: { type: 'string' }, args: { type: 'string' }, session: { type: 'string' }, text: { type: 'string' },
       from: { type: 'string' }, title: { type: 'string' }, prompt: { type: 'string' }, cwd: { type: 'string' }, model: { type: 'string' },
       effort: { type: 'string' }, background: { type: 'string' }, section: { type: 'string' }, via: { type: 'string' }, to: { type: 'string' },
-      top: { type: 'boolean' },
+      top: { type: 'boolean' }, 'queued-before': { type: 'string' }, 'dry-run': { type: 'boolean' },
     },
+    allowPositionals: command === 'outbox',
   });
   switch (command) {
     case 'sessions': {
@@ -97,8 +137,10 @@ async function main(argv) {
       console.log('sent to the CEO');
       return 0;
     }
+    case 'outbox':
+      return outbox(positionals, values);
     default:
-      console.error('usage: vela-bridge sessions | start (--as <id> | --section <id> [--via <id>]) --title --prompt --cwd --model --effort | reparent --session (--to <id> | --top) | section --session <ids> --section <id> | tool --as --tool [--args] | wake --session --text | ceo [--from] --text');
+      console.error('usage: vela-bridge sessions | start (--as <id> | --section <id> [--via <id>]) --title --prompt --cwd --model --effort | reparent --session (--to <id> | --top) | section --session <ids> --section <id> | tool --as --tool [--args] | wake --session --text | ceo [--from] --text | outbox retire --queued-before <ISO-8601> [--dry-run]');
       return 2;
   }
 }
