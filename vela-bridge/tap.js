@@ -14,7 +14,9 @@
 //                                       sidebar does (session patch 22), gated by the launcher as caller
 //                                       `ceo.callerId`, titled, then filed into section_id. Fallback when the
 //                                       build has no capture: start_session as `via` / config `starter`,
-//                                       detach_session to the top level, move_sessions
+//                                       detach_session to the top level, move_sessions (the launcher keeps
+//                                       `via` as the registry parent: that session reports to `via`, and
+//                                       the turn watcher relays it only when `via` is `ceo.callerId`)
 //   POST /v1/reparent {session_id, to_session_id|null}
 //                                       Desktop's "Nest under" (display parent; null = un-nest), no cycles
 //   POST /v1/section  {session_ids, section_id}
@@ -22,8 +24,9 @@
 //   GET  /v1/permissions             open permission prompts of the company CEO's lineage (dispatcher only)
 //   POST /v1/permissions/respond {sessionId, requestId, decision, approval}  answer one prompt, only with
 //                                       Yair's phone signature over that exact prompt (permissions.js)
-// Turn-end watcher: when a top-level session in the CEO's lineage (launcher registry: opened by
-// `ceo.callerId` or nested under one of its reports; never a CEO entry) ends a turn, its last turn
+// Turn-end watcher: when a top-level session the CEO opened directly (launcher registry: its newest open
+// entry has parent `ceo.callerId`; never a CEO entry; a session nested under one of its reports has a
+// Desktop manager and is not relayed, also after a detach) ends a turn, its last turn
 // report goes to the CEO like /v1/ceo (from = title), with a stable x-request-id per turn so a retry
 // is not a second message. Without `ceo.callerId` or a readable registry nothing is relayed.
 // With `ceo.inbound` set, turn ends and /v1/ceo go through the persistent outbox to the Vela Bridge
@@ -106,6 +109,29 @@ function ceoLineage(registry, callerId) {
     }
   }
   return lineage;
+}
+
+/**
+ * Session ids the CEO opened directly: per id the newest open launcher-registry entry (by `openedAt`, a later
+ * line on a tie, no `openedAt` counts as oldest), kept when its parent is `callerId` and it is not a CEO entry.
+ * Like the repo spool's rule (vela-oss `reportOnStop.ts` `hermesParent`), but open entries only and the parent
+ * must be this `callerId`; where the two disagree exactly one of them sends (the spool fingerprint skip covers
+ * both). The turn watcher relays only these: a session nested under one of them (registry parent = that report),
+ * or one a report opened through `/v1/start` `via`, has a Desktop manager it reports to, also after a detach.
+ */
+function ceoDirectReports(registry, callerId) {
+  const newest = new Map();
+  for (const entry of (registry && Array.isArray(registry.sessions) ? registry.sessions : [])) {
+    if (!entry || entry.state !== 'open' || typeof entry.id !== 'string') continue;
+    const at = typeof entry.openedAt === 'string' ? entry.openedAt : '';
+    const kept = newest.get(entry.id);
+    if (kept === undefined || at >= (typeof kept.openedAt === 'string' ? kept.openedAt : '')) newest.set(entry.id, entry);
+  }
+  const direct = new Set();
+  for (const [id, entry] of newest) {
+    if (entry.kind !== 'ceo' && entry.parentId === callerId) direct.add(id);
+  }
+  return direct;
 }
 
 /**
@@ -644,8 +670,9 @@ function readStopStamps(statusDir) {
 
 /**
  * Watches turn ends. A session counts when it is not a side session of anyone (no live spawn lineage;
- * Desktop already reports side sessions to their parent), is not archived, is in the CEO's lineage
- * (`ceoLineage`, registry read when a turn end is seen) and, when `ceo.watchTitlePrefix` is set, its
+ * Desktop already reports side sessions to their parent), is not archived, is a direct report of the CEO
+ * (`ceoDirectReports`, registry read when a turn end is seen; the lineage only names the skipped ones in a log
+ * line) and, when `ceo.watchTitlePrefix` is set, its
  * title starts with it. A turn end = the session is idle and its last activity differs from the last one handled
  * (seeded when the session is first seen, unless it is idle with activity after the previous successful read:
  * a new session whose first turn ended between two reads), so short turns between ticks and queued follow-ups are not
@@ -723,21 +750,27 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
       const stamp = stamps.get(id);
       return Number.isFinite(at) && stamp !== undefined && stamp.at >= at - SPOOLED_MAX_AGE_MS && stamp.fingerprint === reportFingerprint(report);
     };
+    let direct; // read once per tick, only when a confirmed turn end needs it
     let lineage;
-    const inLineage = (id) => {
-      if (lineage === undefined) {
+    const isDirectReport = (id) => {
+      if (direct === undefined) {
+        direct = new Set();
         lineage = new Set();
         if (typeof ceo.callerId !== 'string' || ceo.callerId === '') {
           log('turn watcher: no ceo.callerId; turn ends are not relayed');
         } else {
           try {
-            lineage = ceoLineage(readRegistry(paths.registry), ceo.callerId);
+            const registry = readRegistry(paths.registry);
+            direct = ceoDirectReports(registry, ceo.callerId);
+            lineage = ceoLineage(registry, ceo.callerId);
           } catch (error) {
             log(`turn watcher: launcher registry unreadable (${error.message}); turn ends are not relayed`);
           }
         }
       }
-      return lineage.has(id);
+      if (direct.has(id)) return true;
+      if (lineage.has(id)) log(`turn end of ${id}: not a direct report of ${ceo.callerId} (its manager gets its reports), not relayed`);
+      return false;
     };
     for (const s of states) {
       const activity = String(s.activity ?? s.lastActivityAt ?? '');
@@ -761,7 +794,7 @@ function createTurnWatcher({ desktop, getConfig, log = () => {}, fetchImpl = fet
       }
       settling.delete(s.id);
       markHandled(s.id, activity);
-      if (s.state === 'archived' || s.lineageParentId || !s.title.startsWith(prefix) || !inLineage(s.id)) continue;
+      if (s.state === 'archived' || s.lineageParentId || !s.title.startsWith(prefix) || !isDirectReport(s.id)) continue;
       const report = (await desktop.turnReport(s.id).catch(() => null)) || (s.lastTurnStopped ? '(turn stopped, no report)' : '(turn ended, no report)');
       if (spooledByRepo(s.id, s.activity ?? s.lastActivityAt, report)) {
         log(`turn end of ${s.id}: sent by the repo spool, not relayed`);
@@ -846,4 +879,4 @@ function startTap({ desktop, file = configPath(), log = (line) => console.log(`[
   return server;
 }
 
-module.exports = { startTap, createHandler, dispatcherSecretPath, createTurnWatcher, readStopStamps, reportFingerprint, SPOOLED_MAX_AGE_MS, ceoLineage, ceoPeers, loadConfig, runGate, postSigned, tokenMatches, ALLOWED_TOOLS, REFUSED_TOOLS };
+module.exports = { startTap, createHandler, dispatcherSecretPath, createTurnWatcher, readStopStamps, reportFingerprint, SPOOLED_MAX_AGE_MS, ceoLineage, ceoDirectReports, ceoPeers, loadConfig, runGate, postSigned, tokenMatches, ALLOWED_TOOLS, REFUSED_TOOLS };

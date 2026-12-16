@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const { once } = require('node:events');
-const { startTap, createTurnWatcher, ceoLineage } = require('../tap.js');
+const { startTap, createTurnWatcher, ceoLineage, ceoDirectReports } = require('../tap.js');
 const { view } = require('../desktop.js');
 const { compiledPaths } = require('../paths.js');
 
@@ -324,6 +324,91 @@ test('turn watcher: the CEO itself, sessions outside its lineage, and every sess
   await run({ ceo: { url, secret: 's', callerId: 'hermes:vela-lab', watchTitlePrefix: 'Vela OSS Core ' } }, () => registry);
   assert.equal(received.length, 1, 'an explicit title prefix still narrows the lineage');
   hook.close();
+});
+
+/** Runs a watcher over rows that all end one turn (seed, settle, confirm) and returns what reached the CEO hook. */
+async function relayedAfterOneTurn(rowsAt, registry, config = {}) {
+  const received = [];
+  const hook = http.createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => (body += chunk));
+    request.on('end', () => {
+      received.push(JSON.parse(body));
+      response.end('{}');
+    });
+  });
+  hook.listen(0, '127.0.0.1');
+  await once(hook, 'listening');
+  let now = rowsAt(1);
+  const logs = [];
+  const desktop = { turnStates: async () => now, turnReport: async (id) => `report of ${id}` };
+  const ceo = { url: `http://127.0.0.1:${hook.address().port}/x`, secret: 's', callerId: 'hermes:oss-ceo', ...config };
+  const watcher = createTurnWatcher({ desktop, getConfig: () => ({ ceo }), readRegistry: () => registry, log: (line) => logs.push(line) });
+  try {
+    await watcher.tick(); // seeds
+    now = rowsAt(2);
+    await watcher.tick(); // idle with new activity: settling
+    await watcher.tick(); // same on the next read: a turn end
+  } finally {
+    hook.close();
+  }
+  return { from: received.map((r) => r.from), logs };
+}
+
+test('turn watcher: a worker detached and nested under a CEO report is not relayed; the report itself still is', async () => {
+  // Dev tooling dev 39/40, 2026-12-16: detached from a closed lead (no Desktop spawn parent any more), nested
+  // under the new lead; the registry names the lead as its parent, so the lead (not the CEO) gets its reports.
+  const row = (id, title, activity) => ({ id, title, state: 'idle', lineageParentId: null, running: false, activity, lastTurnStopped: false });
+  const rows = (activity) => [row(LEAD, 'Vela OSS Dev tooling lead 16', activity), row(WORKER, 'Vela OSS Dev tooling dev 39', activity)];
+  const registry = { version: 1, sessions: [
+    { id: 'hermes:oss-ceo', kind: 'ceo', parentId: '', state: 'open' },
+    { id: STARTER, kind: 'permanent', parentId: 'hermes:oss-ceo', state: 'closed', openedAt: '2026-12-15T09:54:06.166Z' },
+    { id: LEAD, kind: 'permanent', parentId: 'hermes:oss-ceo', state: 'open', openedAt: '2026-12-16T10:14:48.596Z' },
+    { id: WORKER, kind: 'worker', parentId: LEAD, state: 'open', openedAt: '2026-12-16T10:13:56.980Z' },
+  ] };
+  const { from, logs } = await relayedAfterOneTurn(rows, registry);
+  assert.deepEqual(from, ['Vela OSS Dev tooling lead 16'], 'only the direct report');
+  assert.ok(logs.some((line) => line === `turn end of ${WORKER}: not a direct report of hermes:oss-ceo (its manager gets its reports), not relayed`));
+  assert.ok(!logs.some((line) => line.includes(`turn end of ${LEAD}: not a direct report`)));
+});
+
+test('turn watcher: the newest registry entry of a session decides (re-homed under a lead: not relayed)', async () => {
+  const row = (id, title, activity) => ({ id, title, state: 'idle', lineageParentId: null, running: false, activity, lastTurnStopped: false });
+  const rows = (activity) => [row(WORKER, 'Vela OSS Core dev 7', activity), row(CHILD, 'Vela OSS Core dev 8', activity)];
+  const ceoEntry = { id: 'hermes:oss-ceo', kind: 'ceo', parentId: '', state: 'open' };
+  const lead = { id: LEAD, kind: 'permanent', parentId: 'hermes:oss-ceo', state: 'open', openedAt: '2026-12-16T09:00:00.000Z' };
+  // The launcher re-homes an entry in place (launcher.ts findLast + parentId); two open entries for one id come
+  // from register + reopen. Defensive: the newest open entry decides, never the line order.
+  // WORKER: an older open entry the CEO opened, a newer one under the lead (listed first: order does not decide).
+  // CHILD: the other way round, re-homed from a lead to the CEO.
+  const registry = { version: 1, sessions: [
+    ceoEntry, lead,
+    { id: WORKER, kind: 'worker', parentId: LEAD, state: 'open', openedAt: '2026-12-16T10:00:00.000Z' },
+    { id: WORKER, kind: 'worker', parentId: 'hermes:oss-ceo', state: 'open', openedAt: '2026-12-16T08:00:00.000Z' },
+    { id: CHILD, kind: 'worker', parentId: LEAD, state: 'open', openedAt: '2026-12-16T08:00:00.000Z' },
+    { id: CHILD, kind: 'worker', parentId: 'hermes:oss-ceo', state: 'open', openedAt: '2026-12-16T10:00:00.000Z' },
+  ] };
+  assert.deepEqual([...ceoDirectReports(registry, 'hermes:oss-ceo')].sort(), [LEAD, CHILD].sort());
+  const { from } = await relayedAfterOneTurn(rows, registry);
+  assert.deepEqual(from, ['Vela OSS Core dev 8']);
+  assert.deepEqual([...ceoDirectReports({ version: 1, sessions: [ceoEntry, { ...lead, state: 'closed' }] }, 'hermes:oss-ceo')], [], 'closed entries are not relayed (the repo spool covers a closed lead)');
+  assert.deepEqual([...ceoDirectReports(undefined, 'hermes:oss-ceo')], []);
+  // A CEO entry is never a direct report, even when its parent is the caller (a nested Desktop CEO).
+  assert.deepEqual([...ceoDirectReports({ version: 1, sessions: [ceoEntry, { id: STARTER, kind: 'ceo', parentId: 'hermes:oss-ceo', state: 'open' }] }, 'hermes:oss-ceo')], []);
+  // An equal openedAt: the later line wins; an entry without openedAt counts as the oldest.
+  const tie = (first, second) => ({ version: 1, sessions: [ceoEntry, { id: WORKER, kind: 'worker', parentId: first, state: 'open', openedAt: '2026-12-16T10:00:00.000Z' }, { id: WORKER, kind: 'worker', parentId: second, state: 'open', openedAt: '2026-12-16T10:00:00.000Z' }] });
+  assert.deepEqual([...ceoDirectReports(tie(LEAD, 'hermes:oss-ceo'), 'hermes:oss-ceo')], [WORKER]);
+  assert.deepEqual([...ceoDirectReports(tie('hermes:oss-ceo', LEAD), 'hermes:oss-ceo')], []);
+  const undated = { version: 1, sessions: [ceoEntry, { id: WORKER, kind: 'worker', parentId: LEAD, state: 'open', openedAt: '2026-12-16T10:00:00.000Z' }, { id: WORKER, kind: 'worker', parentId: 'hermes:oss-ceo', state: 'open' }] };
+  assert.deepEqual([...ceoDirectReports(undated, 'hermes:oss-ceo')], [], 'no openedAt loses to a dated entry');
+});
+
+test('turn watcher: a direct report whose title lacks the prefix is still skipped', async () => {
+  const row = (id, title, activity) => ({ id, title, state: 'idle', lineageParentId: null, running: false, activity, lastTurnStopped: false });
+  const rows = (activity) => [row(LEAD, 'Notes for Yair', activity)];
+  const registry = { version: 1, sessions: [{ id: 'hermes:oss-ceo', kind: 'ceo', parentId: '', state: 'open' }, { id: LEAD, kind: 'permanent', parentId: 'hermes:oss-ceo', state: 'open' }] };
+  assert.deepEqual((await relayedAfterOneTurn(rows, registry, { watchTitlePrefix: 'Vela OSS ' })).from, []);
+  assert.deepEqual((await relayedAfterOneTurn(rows, registry)).from, ['Notes for Yair'], 'no prefix configured: relayed');
 });
 
 test('turn watcher: reads nothing without a CEO channel or with watch off, and backs off when Desktop cannot be read', async () => {

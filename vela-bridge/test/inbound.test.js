@@ -313,6 +313,33 @@ test('turn watcher with ceo.inbound: turn end queued + sent raw; a turn that end
   route.server.close();
 });
 
+test('turn watcher with ceo.inbound: a detached nested worker queues nothing and gets no relayed fingerprint', async () => {
+  const WORKER = 'local_00000000-0000-4000-8000-000000000003';
+  const route = await fakeRoute();
+  const { dir, tokenFile } = tmpState();
+  const ceo = { callerId: 'hermes:oss-ceo', inbound: { url: route.url, tokenFile, conversationId: CONV } };
+  const registry = { version: 1, sessions: [
+    { id: 'hermes:oss-ceo', kind: 'ceo', parentId: '', state: 'open' },
+    { id: LEAD, kind: 'permanent', parentId: 'hermes:oss-ceo', state: 'open' },
+    { id: WORKER, kind: 'worker', parentId: LEAD, state: 'open' },
+  ] };
+  // Detached in Desktop (no spawn parent), nested under the lead only for display.
+  const row = (activity) => ({ id: WORKER, title: 'Vela OSS Dev tooling dev 39', state: 'idle', lineageParentId: null, displayParentId: LEAD, running: false, activity, lastTurnStopped: false });
+  let now = [row(1)];
+  const desktop = { turnStates: async () => now, turnReport: async () => '[done] worker report for its lead' };
+  const outbox = createInboundOutbox({ getCeo: () => ceo, stateDir: dir });
+  const watcher = createTurnWatcher({ desktop, getConfig: () => ({ ceo }), readRegistry: () => registry, outbox });
+  await watcher.tick(); // seeds
+  now = [row(2)];
+  await watcher.tick(); // settling
+  await watcher.tick(); // a turn end: not a direct report
+  assert.equal(route.requests.length, 0);
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, 'vela-bridge-outbox.json'), 'utf8'));
+  assert.deepEqual(saved.items, []);
+  assert.equal(Object.hasOwn(saved.relayed || {}, WORKER), false);
+  route.server.close();
+});
+
 test('turn watcher with ceo.inbound: an idle session whose activity moves with the same report is relayed once, restarts included', async () => {
   const route = await fakeRoute();
   const { dir, tokenFile } = tmpState();
