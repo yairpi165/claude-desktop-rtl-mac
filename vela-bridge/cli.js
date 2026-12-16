@@ -18,7 +18,6 @@
 //                     outbox lock, so it is safe while a bridge that honours the lock runs. Prints counts, sources
 //                     and key suffixes only (never report text, tokens or paths).
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { parseArgs } = require('node:util');
 const { configPath } = require('./paths.js');
@@ -37,17 +36,19 @@ async function call(method, route, body) {
 }
 
 function outbox(positionals, values) {
-  const { createInboundOutbox, parseCutoff, readOutboxFile } = require('./inbound.js');
+  const { createInboundOutbox, parseCutoff, readOutboxFile, outboxFiles, DEFAULT_STATE_DIR } = require('./inbound.js');
   if (positionals.length !== 1 || positionals[0] !== 'retire') throw new Error('usage: vela-bridge outbox retire --queued-before <ISO-8601> [--dry-run]');
   if (!values['queued-before']) throw new Error('outbox retire needs --queued-before <ISO-8601>');
   const cutoff = parseCutoff(values['queued-before']);
-  const stateDir = process.env.VELA_STATE_DIR && path.isAbsolute(process.env.VELA_STATE_DIR) ? process.env.VELA_STATE_DIR : path.join(os.homedir(), '.vela');
-  const file = path.join(stateDir, 'vela-bridge-outbox.json');
-  if (fs.existsSync(file) && !readOutboxFile(file)) throw new Error('the outbox file is not a valid outbox; nothing changed');
-  if (!fs.existsSync(file)) {
+  const stateDir = DEFAULT_STATE_DIR;
+  // The state dir by its last name only (never a full path): enough to see $VELA_STATE_DIR took effect.
+  console.log(`state dir: ${path.basename(stateDir)}${process.env.VELA_STATE_DIR ? ' (from VELA_STATE_DIR)' : ''}`);
+  const outboxFile = outboxFiles(stateDir).file; // the same file the box below uses
+  if (!fs.existsSync(outboxFile)) {
     console.log('no outbox file: nothing pending, nothing retired');
     return 0;
   }
+  if (!readOutboxFile(outboxFile)) throw new Error('the outbox file is not a valid outbox; nothing changed');
   const refuse = () => {
     throw new Error('outbox retire never sends');
   };
@@ -58,13 +59,15 @@ function outbox(positionals, values) {
     console.log(dryRun ? `dry run: ${result.matched} report(s) queued before ${at} would be retired; ${result.pending} pending in all; nothing written` : `retired ${result.retired} of ${result.matched} report(s) queued before ${at} to the dead-letter file; ${result.pending} still pending`);
     for (const [source, count] of Object.entries(result.bySource).sort()) console.log(`  ${count}  ${source}`);
     if (result.keys.length > 0) console.log(`  keys (last 8 chars): ${result.keys.join(' ')}`);
+    if (result.matched > 0) console.log('  note: a report the running bridge had already in flight when retire ran may still reach the CEO; it is in the dead letters all the same');
   };
   try {
     print(box.retire({ queuedBefore: cutoff, dryRun }));
     return 0;
   } catch (error) {
     if (error.bySource) print(error);
-    throw new Error(`outbox retire stopped: ${error.message}`);
+    // Belt and braces: no absolute path ever leaves this command.
+    throw new Error(`outbox retire stopped: ${error.message.split(stateDir).join('<state dir>').replace(/\/[^\s'"()]+/g, '<path>')}`);
   }
 }
 

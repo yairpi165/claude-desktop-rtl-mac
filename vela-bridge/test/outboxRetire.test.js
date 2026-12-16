@@ -8,7 +8,7 @@ const path = require('node:path');
 const http = require('node:http');
 const { once } = require('node:events');
 const { execFile } = require('node:child_process');
-const { createInboundOutbox, parseCutoff, withFileLock, RETIRE_REASON } = require('../inbound.js');
+const { createInboundOutbox, parseCutoff, withFileLock, lockIsStale, RETIRE_REASON } = require('../inbound.js');
 
 const CLI = path.join(__dirname, '..', 'cli.js');
 const CONV = '3d074cbe-fb8f-4a74-a451-659e54aee220';
@@ -150,6 +150,8 @@ test('CLI dry run: counts, sources and key suffixes; writes nothing', async () =
   assert.match(out.stdout, /2 {2}Vela OSS Core lead 1/);
   assert.match(out.stdout, /1 {2}Vela OSS Dev tooling lead 15/);
   assert.match(out.stdout, /keys \(last 8 chars\): ld-big:1 ld-big:2 n-before/);
+  assert.match(out.stdout, new RegExp(`^state dir: ${path.basename(dir)} \\(from VELA_STATE_DIR\\)$`, 'm'));
+  assert.match(out.stdout, /in flight .* may still reach the CEO/);
   assert.deepEqual(snapshot(dir), before, 'dry run writes nothing (no lock, no status, no alert)');
 });
 
@@ -189,7 +191,57 @@ test('CLI: refuses a bad cutoff, a bad subcommand and a corrupt outbox without w
   assert.deepEqual(snapshot(dir), before);
 });
 
-test('concurrent bridge: a later loop save, enqueue or flush never resurrects or sends a retired item', async () => {
+test('write failure after the appends: error code and counts, no path; the appended items stay retired', () => {
+  const { dir, tokenFile } = tmpState();
+  seeded({ dir, tokenFile, fetchImpl: fetchSpy().fn });
+  const retirer = createInboundOutbox({ getCeo: () => ({}), stateDir: dir, fetchImpl: fetchSpy().fn });
+  fs.mkdirSync(`${retirer.files.file}.${process.pid}.tmp`); // the atomic write's temp file cannot be created
+  assert.throws(
+    () => retirer.retire({ queuedBefore: T0 }),
+    (error) => error.retired === 3 && /^outbox write failed \(EISDIR\).*3 retired, 2 still pending$/.test(error.message) && !error.message.includes(dir),
+  );
+  assert.equal(deadLines(dir).length, 3);
+  assert.equal(pendingKeys(dir).length, 5, 'the file itself is unchanged');
+  // A bridge reading this state never sends or keeps the retired items: their dead-letter records drop them.
+  const bridge = createInboundOutbox({ getCeo: () => ({}), stateDir: dir, fetchImpl: fetchSpy().fn });
+  assert.deepEqual(bridge.pending().map((item) => item.key).sort(), ['turn-after', 'turn-equal']);
+});
+
+test('lock contention: the bridge never writes unlocked or blocks; C survives, retired A is never sent', async () => {
+  const { dir, tokenFile } = tmpState();
+  const spy = fetchSpy();
+  const { outbox: bridge, c } = seeded({ dir, tokenFile, fetchImpl: spy.fn });
+  const retirer = createInboundOutbox({ getCeo: () => ({}), stateDir: dir, fetchImpl: fetchSpy().fn });
+  let blockedMs = null;
+  let flushed = null;
+  retirer.retire({
+    queuedBefore: T0,
+    // Retire holds the lock and has read the file; the bridge enqueues C and ticks meanwhile.
+    afterRead: () => {
+      c.set(T0 + 2);
+      const started = Date.now();
+      bridge.enqueue({ key: 'turn-C', source: 'Vela OSS Core lead 1', text: 'fresh report' });
+      bridge.setSeen('local_x', 'act-1');
+      bridge.saveSeen();
+      blockedMs = Date.now() - started;
+      assert.equal(pendingKeys(dir).includes('turn-C'), false, 'no unlocked write while retire holds the lock');
+      flushed = bridge.flush();
+    },
+  });
+  assert.ok(blockedMs < 200, `the bridge did not wait for the lock (${blockedMs} ms)`);
+  assert.deepEqual(await flushed, { sent: 0, deferred: true }, 'no send while another writer holds the lock');
+  assert.equal(spy.calls.length, 0);
+  // Next tick: the deferred save lands; C is kept, the retired items are gone and never sent.
+  bridge.saveSeen();
+  assert.deepEqual(pendingKeys(dir), ['turn-C', 'turn-after', 'turn-equal']);
+  c.set(T0 + 10);
+  await bridge.flush();
+  assert.deepEqual(spy.calls.map((call) => JSON.parse(call.body).idempotency_key).sort(), ['turn-C', 'turn-after', 'turn-equal']);
+  assert.deepEqual(pendingKeys(dir), []);
+  assert.equal(deadLines(dir).length, 3, 'nothing dead-lettered twice');
+});
+
+test('concurrent bridge: a later loop save, enqueue or flush never resurrects or sends a retired item (CLI)', async () => {
   const { dir, tokenFile } = tmpState();
   const requests = [];
   const server = http.createServer((request, response) => {
@@ -204,66 +256,113 @@ test('concurrent bridge: a later loop save, enqueue or flush never resurrects or
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   try {
-    // The running bridge: its outbox holds every item in memory.
     const { outbox: bridge, c, ceo } = seeded({ dir, tokenFile, fetchImpl: fetch });
     ceo.inbound.url = `http://127.0.0.1:${server.address().port}/agent-tools/v1/inbound`;
-    // The CLI retires from the file while the bridge keeps running.
     const out = await runCli(['outbox', 'retire', '--queued-before', '2026-12-16T09:00:00Z'], dir);
     assert.equal(out.code, 0, out.stderr);
-    // The bridge loop writes again: a watcher tick and a new report.
     bridge.setSeen('local_x', 'act-1');
     bridge.saveSeen();
     assert.deepEqual(pendingKeys(dir), ['turn-after', 'turn-equal'], 'the loop save did not write the retired items back');
     c.set(T0 + 2);
     bridge.enqueue({ key: 'turn-new', source: 'Vela OSS Core lead 1', text: 'new' });
-    assert.deepEqual(pendingKeys(dir), ['turn-after', 'turn-equal', 'turn-new']);
     assert.deepEqual(bridge.pending().map((item) => item.key).sort(), ['turn-after', 'turn-equal', 'turn-new']);
-    // Delivery works again: only the kept and the new reports go out.
     await bridge.flush();
     assert.deepEqual(requests.sort(), ['turn-after', 'turn-equal', 'turn-new']);
     assert.deepEqual(pendingKeys(dir), []);
     assert.equal(deadLines(dir).length, 3, 'nothing was dead-lettered twice');
+    const status = JSON.parse(fs.readFileSync(path.join(dir, 'status', 'vela-bridge-inbound.json'), 'utf8'));
+    assert.equal(status.dead_letters, 3, "the bridge's status counts the CLI's dead letters too");
   } finally {
     server.close();
   }
 });
 
-test('concurrent bridge: an item retired while a flush is sending is skipped before its send', async () => {
+test('in flight: an item retired while its send runs is never dead-lettered twice; the rest are skipped before sending', async () => {
   const { dir, tokenFile } = tmpState();
   const sent = [];
+  const logs = [];
   let retiredMidway = false;
   const fetchImpl = async (url, init) => {
-    const { idempotency_key: key } = JSON.parse(init.body);
-    sent.push(key);
+    sent.push(JSON.parse(init.body).idempotency_key);
     if (!retiredMidway) {
       retiredMidway = true;
-      // Another writer retires everything queued before T0 while this send is in flight.
       createInboundOutbox({ getCeo: () => ({}), stateDir: dir, fetchImpl: fetchSpy().fn }).retire({ queuedBefore: T0 });
     }
     return new Response(JSON.stringify({ status: 'admitted' }), { status: 200 });
   };
-  const { outbox: bridge, c, ceo } = seeded({ dir, tokenFile, fetchImpl });
-  ceo.inbound.url = 'http://127.0.0.1:9/agent-tools/v1/inbound';
+  const c = clock(T0 - 60000);
+  const ceo = { inbound: { url: 'http://127.0.0.1:9/agent-tools/v1/inbound', tokenFile, conversationId: CONV } };
+  const bridge = createInboundOutbox({ getCeo: () => ceo, stateDir: dir, now: c.now, fetchImpl, log: (line) => logs.push(line) });
+  bridge.enqueue({ key: 'turn-old', source: 's', text: SECRET });
+  c.set(T0 - 1);
+  bridge.enqueue({ key: 'turn-before', source: 's', text: SECRET });
+  c.set(T0 + 1);
+  bridge.enqueue({ key: 'turn-after', source: 's', text: SECRET });
   c.set(T0 + 10);
-  await bridge.flush();
-  // The first item (turn-old-big:1) was in flight; turn-old-big:2 and turn-before were retired before their sends.
-  assert.deepEqual(sent, ['turn-old-big:1', 'turn-equal', 'turn-after']);
+  assert.deepEqual(await bridge.flush(), { sent: 2 });
+  assert.deepEqual(sent, ['turn-old', 'turn-after'], 'turn-before was retired before its send');
+  assert.deepEqual(deadLines(dir).map((d) => `${d.key} ${d.reason}`), [`turn-old ${RETIRE_REASON}`, `turn-before ${RETIRE_REASON}`], 'one record each, no second dead letter');
+  assert.ok(logs.some((line) => /turn-old was admitted while outbox retire took it \(in flight\)/.test(line)));
   assert.deepEqual(pendingKeys(dir), []);
 });
 
-test('the outbox lock: retire waits for it and fails cleanly (writes nothing) when another live writer keeps it', () => {
+test('the outbox lock: a live writer is waited for and never stolen, however old its lock', () => {
   const { dir, tokenFile } = tmpState();
   seeded({ dir, tokenFile, fetchImpl: fetchSpy().fn });
-  const lockFile = path.join(dir, 'vela-bridge-outbox.json.lock');
   const retirer = createInboundOutbox({ getCeo: () => ({}), stateDir: dir, fetchImpl: fetchSpy().fn });
+  const lockFile = retirer.files.lockFile;
   const started = Date.now();
   withFileLock(lockFile, () => {
-    assert.throws(() => retirer.retire({ queuedBefore: T0 }), /locked by another writer/);
+    assert.throws(() => retirer.retire({ queuedBefore: T0, lockWaitMs: 200 }), /locked by another writer/);
   });
-  assert.ok(Date.now() - started >= 4900, 'waited for the holder');
+  assert.ok(Date.now() - started >= 190, 'waited for the holder');
+  // A live pid whose lock is an hour old is still held.
+  fs.writeFileSync(lockFile, `${process.pid} n0nce\n`);
+  const old = (Date.now() - 3600 * 1000) / 1000;
+  fs.utimesSync(lockFile, old, old);
+  assert.equal(lockIsStale(lockFile), false);
+  assert.throws(() => retirer.retire({ queuedBefore: T0, lockWaitMs: 50 }), /locked by another writer/);
+  assert.equal(fs.readFileSync(lockFile, 'utf8'), `${process.pid} n0nce\n`, 'not stolen, not unlinked');
   assert.equal(pendingKeys(dir).length, 5);
   assert.equal(deadLines(dir).length, 0);
-  // A lock left by a dead process is stale and taken over.
-  fs.writeFileSync(lockFile, '999999');
-  assert.equal(retirer.retire({ queuedBefore: T0 }).retired, 3);
+  // A dead pid is stale and taken over.
+  fs.writeFileSync(lockFile, '999999 dead\n');
+  assert.equal(lockIsStale(lockFile), true);
+  assert.equal(retirer.retire({ queuedBefore: T0, lockWaitMs: 50 }).retired, 3);
+  assert.equal(fs.existsSync(lockFile), false, 'own lock released');
+});
+
+test('the outbox lock: no pid is stale only after 30 s; an unreadable lock is never stale; release only our own', () => {
+  const { dir } = tmpState();
+  const lockFile = path.join(dir, 'x.lock');
+  fs.writeFileSync(lockFile, '');
+  assert.equal(lockIsStale(lockFile), false, 'a fresh empty lock: its writer may still be writing the pid');
+  const old = (Date.now() - 31 * 1000) / 1000;
+  fs.utimesSync(lockFile, old, old);
+  assert.equal(lockIsStale(lockFile), true);
+  fs.writeFileSync(lockFile, '999999 dead\n');
+  fs.chmodSync(lockFile, 0o000);
+  assert.equal(lockIsStale(lockFile), false, 'unreadable: never stale');
+  fs.chmodSync(lockFile, 0o600);
+  fs.unlinkSync(lockFile);
+  // If our lock was replaced by another writer's, our release leaves theirs alone.
+  withFileLock(lockFile, () => fs.writeFileSync(lockFile, `${process.pid} someone-else\n`));
+  assert.equal(fs.readFileSync(lockFile, 'utf8'), `${process.pid} someone-else\n`);
+});
+
+test('CLI: a lock it cannot create (EACCES) fails with the code, nothing changed, no path', async () => {
+  const { dir, tokenFile } = tmpState();
+  seeded({ dir, tokenFile, fetchImpl: fetchSpy().fn });
+  fs.mkdirSync(path.join(dir, 'status'), { recursive: true });
+  const before = snapshot(dir);
+  fs.chmodSync(dir, 0o555);
+  try {
+    const out = await runCli(['outbox', 'retire', '--queued-before', '2026-12-16T09:00:00Z'], dir);
+    assert.equal(out.code, 1);
+    assert.match(out.stderr, /outbox retire stopped: outbox lock failed \(EACCES\); nothing changed/);
+    assert.equal((out.stdout + out.stderr).includes(dir), false);
+  } finally {
+    fs.chmodSync(dir, 0o700);
+  }
+  assert.deepEqual(snapshot(dir), before);
 });
