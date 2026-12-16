@@ -48,6 +48,8 @@ const HELD = new Set([401, 403, 404]);
 const LOCK_WAIT_MS = 5000;
 const LOCK_STALE_MS = 30 * 1000;
 const RETIRE_REASON = 'stale: retired by CEO before repair';
+const LOCK_ALERT_MS = 5 * 60 * 1000; // deferred this long in a row: alert (a lock that never turns stale)
+const LOCK_ALERT = 'reports held: the outbox lock (vela-bridge-outbox.json.lock) has been held by another writer for 5 min or more; nothing is sent or saved until it is released (check for a stuck outbox retire or a non-file at that path)';
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$/;
 
 class OutboxLockError extends Error {}
@@ -314,6 +316,7 @@ function createInboundOutbox({ getCeo, stateDir = DEFAULT_STATE_DIR, fetchImpl =
   let running = null;
   let seenDirty = false;
   let dirty = false; // a save was deferred (lock held by another writer)
+  let deferredSince = null; // first flush deferred in the current run of deferrals
   let locked = 0; // depth: this outbox holds the lock
   let deadOffset = 0; // bytes of the dead-letter file already read
   let deadIno = null;
@@ -384,6 +387,26 @@ function createInboundOutbox({ getCeo, stateDir = DEFAULT_STATE_DIR, fetchImpl =
     const before = state.items.length;
     state.items = state.items.filter((item) => !retired.has(itemId(item)));
     if (state.items.length < before) log(`inbound: ${before - state.items.length} report(s) retired by outbox retire; dropped here`);
+  }
+  /** Every retire record in the whole dead-letter file (retire only: a CLI run reads it once). */
+  function retiredIdsInFile() {
+    const ids = new Set();
+    let text = '';
+    try {
+      text = fs.readFileSync(deadFile, 'utf8');
+    } catch {
+      return ids;
+    }
+    for (const line of text.split('\n')) {
+      if (line === '') continue;
+      try {
+        const record = JSON.parse(line);
+        if (record && record.reason === RETIRE_REASON) ids.add(itemId(record));
+      } catch {
+        // not a record of ours
+      }
+    }
+    return ids;
   }
   const writeState = () => writePrivate(file, JSON.stringify(state, null, 2) + '\n');
   /** Bridge save: under the lock, after reading retire records; deferred (dirty) when the lock is busy. */
@@ -462,7 +485,20 @@ function createInboundOutbox({ getCeo, stateDir = DEFAULT_STATE_DIR, fetchImpl =
   async function flushOnce() {
     readRetired();
     // Another writer (outbox retire) holds the outbox: send and save nothing this tick.
-    if (lockHeldByOther(lockFile)) return { sent: 0, deferred: true };
+    if (lockHeldByOther(lockFile)) {
+      if (deferredSince === null) deferredSince = now();
+      if (now() - deferredSince >= LOCK_ALERT_MS && alert !== LOCK_ALERT) {
+        raise(LOCK_ALERT);
+        writeStatus();
+      }
+      return { sent: 0, deferred: true };
+    }
+    deferredSince = null;
+    if (alert === LOCK_ALERT) {
+      alert = null;
+      log('inbound: the outbox lock is free again; alert cleared');
+      writeStatus();
+    }
     if (dirty) save();
     const due = state.items.filter((item) => item.nextAt <= now());
     if (due.length === 0) return { sent: 0 };
@@ -576,7 +612,10 @@ function createInboundOutbox({ getCeo, stateDir = DEFAULT_STATE_DIR, fetchImpl =
         const disk = readOutboxFile(file);
         if (!disk) throw fail('the outbox file is missing or not a valid outbox; nothing changed');
         const map = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : {});
-        state = { version: 1, items: disk.items, seen: map(disk.seen), relayed: map(disk.relayed) };
+        // Items an earlier run already dead-lettered (its outbox write failed) are retired already: never append twice.
+        const done = retiredIdsInFile();
+        state = { version: 1, items: disk.items.filter((item) => !done.has(itemId(item))), seen: map(disk.seen), relayed: map(disk.relayed) };
+        const stale = disk.items.length - state.items.length; // in the file, but retired already
         afterRead();
         const items = pick(state.items);
         let retired = 0;
@@ -590,13 +629,13 @@ function createInboundOutbox({ getCeo, stateDir = DEFAULT_STATE_DIR, fetchImpl =
             break;
           }
         }
-        if (retired > 0) {
+        if (retired > 0 || stale > 0) {
           try {
             writeState();
           } catch (error) {
             failure = fail(`outbox write failed (${error.code || 'error'}); the ${retired} appended report(s) are retired all the same (the bridge drops them on their dead-letter records)`);
           }
-          raise(`${retired} report(s) queued before ${new Date(queuedBefore).toISOString()} retired to the dead-letter file (${RETIRE_REASON})`);
+          if (retired > 0) raise(`${retired} report(s) queued before ${new Date(queuedBefore).toISOString()} retired to the dead-letter file (${RETIRE_REASON})`);
         }
         writeStatus();
         const result = summary(items, retired, state.items.length);

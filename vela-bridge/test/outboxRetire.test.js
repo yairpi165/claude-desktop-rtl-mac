@@ -366,3 +366,47 @@ test('CLI: a lock it cannot create (EACCES) fails with the code, nothing changed
   }
   assert.deepEqual(snapshot(dir), before);
 });
+
+test('a lock that never turns stale: after 5 min of deferred flushes an alert is raised; cleared when the lock is free', async () => {
+  const { dir, tokenFile } = tmpState();
+  const spy = fetchSpy();
+  const { outbox: bridge, c } = seeded({ dir, tokenFile, fetchImpl: spy.fn });
+  const lockFile = bridge.files.lockFile;
+  fs.mkdirSync(lockFile); // a non-file at the lock path: never stale, never takeable
+  const status = () => JSON.parse(fs.readFileSync(bridge.files.statusFile, 'utf8'));
+  const alerts = () => (fs.existsSync(bridge.files.alertFile) ? fs.readFileSync(bridge.files.alertFile, 'utf8') : '');
+  c.set(T0 + 10);
+  assert.deepEqual(await bridge.flush(), { sent: 0, deferred: true });
+  c.set(T0 + 10 + 4 * 60 * 1000);
+  await bridge.flush();
+  assert.equal(alerts().includes('outbox lock'), false, 'no alert before 5 min');
+  c.set(T0 + 10 + 5 * 60 * 1000);
+  await bridge.flush();
+  assert.equal(status().state, 'alert');
+  assert.match(status().line, /outbox lock .* held by another writer for 5 min or more/);
+  await bridge.flush();
+  assert.equal(alerts().split('\n').filter((line) => line.includes('outbox lock')).length, 1, 'one alert line, not one per tick');
+  assert.equal(spy.calls.length, 0);
+  fs.rmdirSync(lockFile);
+  await bridge.flush();
+  assert.notEqual(status().line.includes('outbox lock'), true, 'alert cleared once the lock is free');
+  assert.equal(spy.calls.length, 5, 'delivery resumed');
+});
+
+test('a second retire after "outbox write failed" never appends the same items again', () => {
+  const { dir, tokenFile } = tmpState();
+  seeded({ dir, tokenFile, fetchImpl: fetchSpy().fn });
+  const first = createInboundOutbox({ getCeo: () => ({}), stateDir: dir, fetchImpl: fetchSpy().fn });
+  const blocker = `${first.files.file}.${process.pid}.tmp`;
+  fs.mkdirSync(blocker);
+  assert.throws(() => first.retire({ queuedBefore: T0 }), /outbox write failed/);
+  fs.rmdirSync(blocker);
+  assert.equal(deadLines(dir).length, 3);
+  const second = createInboundOutbox({ getCeo: () => ({}), stateDir: dir, fetchImpl: fetchSpy().fn });
+  const result = second.retire({ queuedBefore: T0 });
+  assert.equal(result.retired, 0);
+  assert.equal(result.pending, 2);
+  assert.equal(deadLines(dir).length, 3, 'no duplicate dead letters');
+  assert.deepEqual(pendingKeys(dir), ['turn-after', 'turn-equal'], 'the file now matches the records');
+  assert.equal(JSON.parse(fs.readFileSync(second.files.statusFile, 'utf8')).dead_letters, 3);
+});
