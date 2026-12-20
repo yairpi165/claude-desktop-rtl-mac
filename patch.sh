@@ -462,12 +462,20 @@ install_patch() {
     #
     # The three team-id-coupled keys are stripped: they reference Anthropic's
     # team ID Q6L2SF6YDW and macOS rejects them under an ad-hoc signature.
+    # So is every other com.apple.developer.* key (needs Anthropic's profile).
     ENTITLEMENTS_FILE="$TMP_DIR/entitlements.plist"
     mkdir -p "$TMP_DIR"
     if codesign -d --entitlements :- "$SOURCE_APP" > "$ENTITLEMENTS_FILE" 2>/dev/null && [ -s "$ENTITLEMENTS_FILE" ]; then
         /usr/libexec/PlistBuddy -c "Delete :com.apple.application-identifier" "$ENTITLEMENTS_FILE" 2>/dev/null || true
         /usr/libexec/PlistBuddy -c "Delete :com.apple.developer.team-identifier" "$ENTITLEMENTS_FILE" 2>/dev/null || true
         /usr/libexec/PlistBuddy -c "Delete :keychain-access-groups" "$ENTITLEMENTS_FILE" 2>/dev/null || true
+        # Every other com.apple.developer.* key is a restricted entitlement that needs Anthropic's provisioning
+        # profile; under our signature launchd refuses to spawn the app (19.x added associated-domains:
+        # "Launchd job spawn failed", POSIX 163).
+        local key
+        for key in $(/usr/libexec/PlistBuddy -c "Print" "$ENTITLEMENTS_FILE" 2>/dev/null | sed -n 's/^    \(com\.apple\.developer\.[^ ]*\) = .*/\1/p'); do
+            /usr/libexec/PlistBuddy -c "Delete :$key" "$ENTITLEMENTS_FILE" 2>/dev/null || true
+        done
         log "Preserving entitlements from original (incl. virtualization for Cowork)..."
         codesign --force --deep --sign "$SIGN_WITH" --entitlements "$ENTITLEMENTS_FILE" "$PATCHED_APP" 2>&1 | while IFS= read -r line; do
             log "$line"
