@@ -13,7 +13,9 @@ const managerChunks = files.filter((n) => read(n).includes('exports.claudeCodeSe
 if (managerChunks.length !== 1) missing.push(`exactly one chunk exporting claudeCodeSessionManager (found ${managerChunks.length})`);
 const serverChunks = files.filter((n) => {
   const s = read(n);
-  return s.includes('Starting sessions is not enabled here.') && s.includes('unreadRefusals') && s.includes('sessionInReachOf');
+  // "unreadRefusals" (18.x) is gone in 19.x, where the ccd_session factory is a wrapper that names start_session.
+  return s.includes('Starting sessions is not enabled here.') && s.includes('sessionInReachOf')
+    && (s.includes('unreadRefusals') || s.includes('"start_session"'));
 });
 if (serverChunks.length === 0) missing.push('the chunk with the ccd_session / ccd_session_mgmt servers');
 const all = files.map(read).join('\n');

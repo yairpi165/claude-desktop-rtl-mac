@@ -1,9 +1,10 @@
 'use strict';
 // Adapter from the Vela bridge tap onto Claude Desktop's main-process internals (checked on
-// 18.19841.1). Everything is found at runtime by stable strings, never by minified names:
+// 18.19841.1 and 19.39161.4). Everything is found at runtime by stable strings, never by minified names:
 //   - the session manager: the chunk that has `exports.claudeCodeSessionManager=`;
 //   - the two in-process tool servers: exported factories whose source names them
-//     (`ccd_session`: has "unreadRefusals" and "start_session"; `ccd_session_mgmt`: has
+//     (`ccd_session`: has "unreadRefusals" and "start_session" (18.x) or "start_session" and
+//     "handleToolCall:async" (19.x wrapper); `ccd_session_mgmt`: has
 //     "sessionInReachOf"), each checked by its `serverName` after the call.
 // Tools run through the server's own handleToolCall with a context for the manager session, so
 // Desktop applies its own rules (start_session makes a child of that session; the session patches
@@ -117,7 +118,10 @@ function createDesktopAdapter({ buildDir, requireImpl = require, globalRef = glo
       if (!manager && source.includes(MANAGER_MARKER)) manager = requireImpl(file).claudeCodeSessionManager;
       if (source.includes('Starting sessions is not enabled here.') || source.includes("This tool requires user approval, which isn't available in this context.")) {
         const mod = requireImpl(file);
-        sessionServer = sessionServer || findServer(mod, SESSION_SERVER, ['unreadRefusals', 'start_session']);
+        // 18.x: the factory names "unreadRefusals"; 19.x: an exported wrapper around it that names start_session and
+        // sets handleToolCall (serverName is still checked after the call).
+        sessionServer = sessionServer || findServer(mod, SESSION_SERVER, ['unreadRefusals', 'start_session'])
+          || findServer(mod, SESSION_SERVER, ['start_session', 'handleToolCall:async']);
         mgmtServer = mgmtServer || findServer(mod, MGMT_SERVER, ['sessionInReachOf']);
         // The sidebar factory is tiny (`return{serverName:…,tools:…,isEnabled:…,handleToolCall:…()}`);
         // only tool-server factories have this shape, and serverName is checked after the call.

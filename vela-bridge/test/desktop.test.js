@@ -60,3 +60,21 @@ test('adapter says clearly when the internals are missing', async () => {
   fs.writeFileSync(path.join(dir, 'index.chunk-A.js'), '');
   await assert.rejects(createDesktopAdapter({ buildDir: dir, requireImpl: () => ({}) }).listSessions(), /internals not found: session manager, ccd_session, ccd_session_mgmt/);
 });
+
+test('adapter finds the 19.x ccd_session wrapper (no "unreadRefusals" in its source)', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'build-'));
+  const sessionServer = { serverName: 'ccd_session', handleToolCall: async () => ({ content: [{ type: 'text', text: 'ok' }] }) };
+  const mgmtServer = { serverName: 'ccd_session_mgmt', handleToolCall: async () => ({ content: [] }) };
+  fs.writeFileSync(path.join(dir, 'index.chunk-A.js'), '/* exports.claudeCodeSessionManager= */');
+  fs.writeFileSync(path.join(dir, 'index.chunk-B.js'), '/* Starting sessions is not enabled here. */');
+  const fakeRequire = (file) =>
+    file.endsWith('A.js')
+      ? { claudeCodeSessionManager: { sessions: new Map() } }
+      : {
+          other: function Xx() { void 'start_session'; return { serverName: 'ccd_view', handleToolCall() {} }; },
+          O: function Ov() { void 'e==="start_session" handleToolCall:async'; return sessionServer; },
+          fr: function Km() { void 'sessionInReachOf'; return mgmtServer; },
+        };
+  const desktop = createDesktopAdapter({ buildDir: dir, requireImpl: fakeRequire });
+  assert.equal(await desktop.callTool('ccd_session', 'start_session', {}, PARENT), 'ok');
+});

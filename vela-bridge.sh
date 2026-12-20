@@ -8,7 +8,7 @@
 # mode 0600) that lets the Vela CEO (Hermes) and the Vela dispatcher drive Code-tab sessions with
 # Desktop's own session tools: start a child of a given manager session, send messages, set
 # title/model/effort, archive/unarchive, stop, list with state. delete_session and clear_session are
-# never offered. Skipped with VELA_BRIDGE=0. Checked on 18.19841.1.
+# never offered. Skipped with VELA_BRIDGE=0. Checked on 18.19841.1 and 19.39161.4.
 # ============================================================================
 
 VELA_BRIDGE="${VELA_BRIDGE-1}"
