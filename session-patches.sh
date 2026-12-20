@@ -70,7 +70,7 @@
 #
 # Minified aliases change per release, so everything is matched by regex. Each patch self-verifies
 # (exactly one marker, file still parses) and aborts the build otherwise. Checked on 2.42304.0 (1-3)
-# 3.1623.3 and 3.6556.2 (1-11), 4.23118.0 (1-12), 5.1231.2 (1-17), 18.19841.1 (1-20).
+# 3.1623.3 and 3.6556.2 (1-11), 4.23118.0 (1-12), 5.1231.2 (1-17), 18.19841.1 (1-22), 19.39161.4 (1-22).
 # ============================================================================
 
 SIDE_CAP=1000
@@ -98,6 +98,7 @@ MODELCEIL_MARKER="child model may exceed parent (local patch)"
 EFFORTCEIL_MARKER="child effort may exceed parent (local patch)"
 CHILDDESC_MARKER="child model/effort descriptions updated (local patch)"
 REPARENT_METHOD_MARKER="side session re-parent method (local patch)"
+REPARENT_DELEGATE_MARKER="session manager delegates re-parent (local patch)"
 REPARENT_TOOL_MARKER="detach_session moves under to_session_id (local patch)"
 REPARENT_CALL_MARKER="detach_session passes to_session_id (local patch)"
 REPARENT_SCHEMA_MARKER="detach_session to_session_id parameter (local patch)"
@@ -118,7 +119,7 @@ apply_session_patches() {
     [ -n "$target" ] || _sp_die "start_session guard not found — Claude Desktop internals changed. Aborting (no broken app produced)."
     n=$(grep -oF "$STARTSESS_ANCHOR" "$target" | wc -l | tr -d ' ')
     [ "$n" = "1" ] || _sp_die "expected 1 start_session guard, found $n in $(basename "$target") — aborting to avoid mispatch"
-    MARK="$STARTSESS_MARKER" perl -0777 -i -pe 'BEGIN{$m=$ENV{MARK}} s/if\((\w+)==="start"&&!([\w.]+)\(([\w,]+)\)\)throw Error\((\w+)\.owedTaskId===void 0\?/if(!1\/*$m*\/&&$1==="start"&&!$2($3))throw Error($4.owedTaskId===void 0?/' "$target"
+    MARK="$STARTSESS_MARKER" perl -0777 -i -pe 'BEGIN{$m=$ENV{MARK}} s/if\((\w+)==="start"&&!((?:\w|\.|\(\))+?)\(([\w,]+)\)\)throw Error\((\w+)\.owedTaskId===void 0\?/if(!1\/*$m*\/&&$1==="start"&&!$2($3))throw Error($4.owedTaskId===void 0?/' "$target"
     n=$(grep -oF "$STARTSESS_MARKER" "$target" | wc -l | tr -d ' ')
     [ "$n" = "1" ] || _sp_die "verification failed: start_session marker count=$n (expected 1) — guard shape changed"
     node --check "$target" || _sp_die "patched $(basename "$target") does not parse"
@@ -160,7 +161,7 @@ apply_session_patches() {
 
     echo ""; echo "► Updating the system-prompt text about starts on session-started turns..."
     _sp_optional "$build_dir" "the app refuses a start: propose instead" "$PROMPT1_MARKER" \
-        's/On a turn that another session\x27s message or an automated event started, the app refuses a start: propose instead; the one exception is a \\`<side-sessions-event>\\` turn right after the user\x27s own turn here \(or another such turn\), where a step they asked to have in its own session may start, in this project only\./Starting a session works on any turn, including one that another session\x27s message or an automated event started ($ENV{MARKER})./'
+        's/On a turn that another session\x27s message or an automated event started, the app refuses a start: propose instead; the one exception is a \\`<side-sessions-event>\\` turn right after the user\x27s own turn here \(or another such turn\), where a step they asked to have in its own session may start(?:, in this project only| \(no cloud, no preset\))\./Starting a session works on any turn, including one that another session\x27s message or an automated event started ($ENV{MARKER})./'
     _sp_optional "$build_dir" "and the app refuses to start one while you work on it" "$PROMPT2_MARKER" \
         's/so nothing in it counts as the user asking for a session, and the app refuses to start one while you work on it \(or on any later message from a session\): "user_asked" needs the user\x27s own words to you here; anything else worth splitting off is a proposal\./so nothing in it counts as the user asking for a session; still, the app lets you start sessions on this or any later turn when the work calls for it ($ENV{MARKER})./'
 
@@ -172,7 +173,7 @@ apply_session_patches() {
     _sp_optional "$build_dir" "wakeWaitsForPerson(" "$CUTSHORT_MARKER" \
         's/(\|\|!!(\w+)\.stoppedUntilPersonSends\|\|)(!\2\.isRunning&&\2\.lastTurnCutShort===!0\})/$1!1\/*$ENV{MARKER}*\/&&$3/'
     _sp_optional "$build_dir" "Starting sessions requires a user at the keyboard" "$UNATTENDED_MARKER" \
-        's/if\(([\w.]+\(\w+\.sessionId,\(\w+=>this\.sessions\.get\(\w+\)\)\))\)throw Error\("Starting sessions requires a user at the keyboard/if(!1\/*$ENV{MARKER}*\/&&$1)throw Error("Starting sessions requires a user at the keyboard/'
+        's/if\(([\w.]+\(\w+\.sessionId,\(\w+=>this\.(?:deps\.sessions\(\)|sessions)\.get\(\w+\)\)\))\)throw Error\("Starting sessions requires a user at the keyboard/if(!1\/*$ENV{MARKER}*\/&&$1)throw Error("Starting sessions requires a user at the keyboard/'
 
     echo ""; echo "► Waking the parent on each side-session report..."
     _sp_optional "$build_dir" 'wakeWaitsForSideSessions(' "$WAKEEACH_MARKER" \
@@ -206,7 +207,10 @@ apply_session_patches() {
     # after a handoff) instead of to top level, so the child's turn ends and reports reach the new manager.
     echo ""; echo "► Letting a manager hand its side sessions to another session (detach_session to_session_id)..."
     _sp_optional "$build_dir" 'async detachFromParent(' "$REPARENT_METHOD_MARKER" \
-        's#(async detachFromParent\((\w+),(\w+)\)\{let (\w+)=this\.sessions\.get\(\2\);if\(!\4\)throw Error\("Session not found\."\);let (\w+)=([\w.]+)\(\4\);if\(!\5\)\{[^{}]*\}([\w.]+)\(\4\);)#async reparentSessionTo(e,t){let i=this.sessions.get(e),p=this.sessions.get(t);if(!i)throw Error("Session not found.");if(!p||p.isArchived)throw Error("the session to move it under was not found or is archived");if(e===t)throw Error("a session can not be moved under itself");for(let q=p,k=0;q&&k<64;k++){if(q.sessionId===e)throw Error("that session is nested under the one being moved");q=q.spawnedFrom?.sessionId?this.sessions.get(q.spawnedFrom.sessionId):void 0}if(!i.spawnedFrom)throw Error("only a side session can be moved");$7(i);i.spawnedFrom={...i.spawnedFrom,sessionId:t};i.lineageDetached=void 0;i.lineageDetachedBy=void 0;i.displayParentSessionId=void 0;this.sessions.relink(i);let s=this.saveSession(i);this.persistence.flush(e);this.emitSessionUpdated(i);await s;try{this.linkedFamilyRoster.refreshLinkedFamilyRoster?.(i)}catch{}/*$ENV{MARKER}*/}$1#'
+        's#(async detachFromParent\((\w+),(\w+)\)\{let (\w+)=this\.sessions\.get\(\2\);if\(!\4\)throw Error\("Session not found\."\);let (\w+)=([\w.]+)\(\4\);if\(!\5\)\{[^{}]*\}([\w.]+)\(\4\);)#async reparentSessionTo(e,t){let i=this.sessions.get(e),p=this.sessions.get(t);if(!i)throw Error("Session not found.");if(!p||p.isArchived)throw Error("the session to move it under was not found or is archived");if(e===t)throw Error("a session can not be moved under itself");for(let q=p,k=0;q&&k<64;k++){if(q.sessionId===e)throw Error("that session is nested under the one being moved");q=q.spawnedFrom?.sessionId?this.sessions.get(q.spawnedFrom.sessionId):void 0}if(!i.spawnedFrom)throw Error("only a side session can be moved");$7(i);i.spawnedFrom={...i.spawnedFrom,sessionId:t};i.lineageDetached=void 0;i.lineageDetachedBy=void 0;i.displayParentSessionId=void 0;this.sessions.relink(i);let s=this.saveSession(i);this.persistence.flush(e);this.emitSessionUpdated(i);await s;try{this.linkedFamilyRoster.refreshLinkedFamilyRoster?.(i)}catch{}/*$ENV{MARKER}*/}$1#; s#(async detachFromParent\((\w+),(\w+)\)\{let (\w+)=this\.deps\.sessions\(\)\.get\(\2\);if\(!\4\)throw Error\("Session not found\."\);let (\w+)=([\w.]+)\(\4\);if\(!\5\)\{[^{}]*\}([\w.]+)\(\4\);)#async reparentSessionTo(e,t){let i=this.deps.sessions().get(e),p=this.deps.sessions().get(t);if(!i)throw Error("Session not found.");if(!p||p.isArchived)throw Error("the session to move it under was not found or is archived");if(e===t)throw Error("a session can not be moved under itself");for(let q=p,k=0;q&&k<64;k++){if(q.sessionId===e)throw Error("that session is nested under the one being moved");q=q.spawnedFrom?.sessionId?this.deps.sessions().get(q.spawnedFrom.sessionId):void 0}if(!i.spawnedFrom)throw Error("only a side session can be moved");$7(i);i.spawnedFrom={...i.spawnedFrom,sessionId:t};i.lineageDetached=void 0;i.lineageDetachedBy=void 0;i.displayParentSessionId=void 0;this.deps.sessions().relink(i);let s=this.deps.saveSession(i);this.deps.persistence().flush(e);this.deps.emitSessionUpdated(i);await s;try{this.deps.linkedFamilyRoster().refreshLinkedFamilyRoster?.(i)}catch{}/*$ENV{MARKER}*/}$1#'
+    # 19.x: detachFromParent lives in parentChildSessions; the session manager only delegates to it.
+    _sp_optional "$build_dir" 'this.detachFromParent=(...e)=>this.parentChildSessions.detachFromParent(...e)' "$REPARENT_DELEGATE_MARKER" \
+        's#this\.detachFromParent=\(\.\.\.(\w+)\)=>this\.parentChildSessions\.detachFromParent\(\.\.\.\1\),#this.reparentSessionTo=(...$1)=>this.parentChildSessions.reparentSessionTo(...$1)/*$ENV{MARKER}*/,$&#'
     _sp_optional "$build_dir" 'detach_session only moves a session this session started' "$REPARENT_TOOL_MARKER" \
         's#async function (\w+)\((\w+),(\w+),(\w+),(\w+),(\w+)\)\{(let (\w+)=await \3\.getSession\(\6\);if\(!\8\)return (\w+)\.(\w+)\(\5\?"This session is no longer available\.".{0,2500}?return \9\.(\w+)\(\x60Session \$\{\w+\} is already a top-level session\..{0,300}?)let (\w+)=\8\.lineage\.sessionId;try\{await \3\.detachFromParent\(\6,"agent"\)\}#async function $1($2,$3,$4,$5,$6,__rpTo){$7let $12=$8.lineage.sessionId;if(!$5&&typeof __rpTo=="string"&&__rpTo.trim()!==""){let __t=__rpTo.trim();try{await $3.reparentSessionTo($6,__t)}catch(__e){return $9.$10("Session "+$6+" was not moved: "+(__e instanceof Error?__e.message:"the app could not move it right now."))}return $9.$11("Session "+$6+" now nests under session "+__t+": its turn ends and reports go to that session from now on, not to you, and it is archived along with that session.",{outcome:"did",subject:$8.title})}/*$ENV{MARKER}*/try{await $3.detachFromParent($6,"agent")}#s'
     _sp_optional "$build_dir" 'detach_session only moves a session this session started' "$REPARENT_CALL_MARKER" \
@@ -219,7 +223,7 @@ apply_session_patches() {
     # 22. Capture each window's LocalSessions start for the Vela bridge (top-level sessions as the UI opens them).
     echo ""; echo "► Letting the Vela bridge open top-level sessions the way the sidebar does (LocalSessions start)..."
     _sp_optional "$build_dir" 'LocalSessions.start:' "$LOCALSTART_MARKER" \
-        's#(\w+\.\w+\((\w+)\.webContents,\w+\?"run_now":"window"\).{0,6000}?)(return (\w+)\((\w+),\{start:(\w+)=>(\w+)\(\6\.sessionId,(\w+)\(\5\.getAccountIds\(\)\),(\w+)\.start\(\6\)\))#$1(globalThis.__velaLocalStarts||=new Set).add({webContents:$2.webContents,start:(__x)=>$7(__x.sessionId,$8($5.getAccountIds()),$9.start(__x))});/*$ENV{MARKER}*/$3#s'
+        's#(\w+\.\w+\((\w+)\.webContents,\w+\?"run_now":"window"(?:,\w+)?\).{0,6000}?)(return (\w+)\((\w+),\{start:(\w+)=>(\w+)\(\6\.sessionId,(\w+)\(\5\.getAccountIds\(\)\),(\w+)\.start\(\6\)\))#$1(globalThis.__velaLocalStarts||=new Set).add({webContents:$2.webContents,start:(__x)=>$7(__x.sessionId,$8($5.getAccountIds()),$9.start(__x))});/*$ENV{MARKER}*/$3#s'
 }
 
 # _sp_optional <build dir> <fixed-string probe> <marker> <perl substitution> [maybe]
